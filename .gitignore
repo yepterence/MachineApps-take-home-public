@@ -148,3 +148,7 @@ dist
 # OS
 .DS_Store
 Thumbs.db
+
+# MISC
+# skills in this folder are dupes of .cursor created by claude
+.claude/
