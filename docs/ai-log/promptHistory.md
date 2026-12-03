@@ -63,3 +63,19 @@ Paste earlier prompts here as B1, B2, … with `(backfilled)` in the heading. Li
 - **Intent:** Implement /debug/transform endpoint in routes.py to exercise camera_to_robot and robot_to_camera
 - **Outcome:** Implemented POST /palletizer/debug/transform in backend/api/routes.py and added backend/tests/test_routes.py; 46/46 pytest tests pass in local venv.
 - **Verified by me:**
+
+## 8 — 2026-12-03
+
+- **Tool:** Cursor
+- **Model:** Gemini 4 Neon
+- **Intent:** Implement calculate_place_positions (T3) and unit tests per plan
+- **Outcome:** Implemented calculate_place_positions in backend/palletizer/grid.py and added backend/tests/test_grid.py; 81/81 pytest tests pass in Docker backend container (35/35 in test_grid.py).
+- **Verified by me:**
+
+## 9 — 2026-12-03
+
+- **Tool:** Cursor
+- **Model:** Gemini 4 Neon
+- **Intent:** Wire GET /debug/positions in routes.py to palletizer.grid.calculate_place_positions with tests
+- **Outcome:** Wired GET /palletizer/debug/positions in backend/api/routes.py to palletizer.grid.calculate_place_positions and added route tests in backend/tests/test_routes.py; 84/84 pytest tests pass in Docker backend container (6/6 in test_routes.py).
+- **Verified by me:**

@@ -5,7 +5,12 @@ import numpy as np
 import pytest
 from fastapi import HTTPException
 
-from api.routes import VisionDetection, test_transform as debug_transform_route
+from api.routes import (
+    VisionDetection,
+    get_calculated_positions as debug_positions_route,
+    test_transform as debug_transform_route,
+)
+from palletizer.grid import calculate_place_positions
 from transforms.coordinate import CAMERA_POSITION_MM, camera_to_robot
 
 
@@ -58,3 +63,59 @@ class TestDebugTransformRoute:
         with pytest.raises(HTTPException) as exc_info:
             asyncio.run(debug_transform_route(detection))
         assert exc_info.value.status_code == 400
+
+
+class TestDebugPositionsRoute:
+    def test_default_parameters_match_grid_calculation(self):
+        result = asyncio.run(debug_positions_route())
+
+        expected = calculate_place_positions(
+            rows=2,
+            cols=2,
+            box_size_mm=(100.0, 100.0, 50.0),
+            pallet_origin_mm=(400.0, -200.0, 100.0),
+            spacing_mm=10.0,
+        )
+        assert result["rows"] == 2
+        assert result["cols"] == 2
+        assert result["spacing_mm"] == 10.0
+        assert result["total_positions"] == 4
+        assert [
+            (p["x_mm"], p["y_mm"], p["z_mm"]) for p in result["positions"]
+        ] == expected
+        assert [
+            (p["index"], p["row"], p["col"]) for p in result["positions"]
+        ] == [(0, 0, 0), (1, 0, 1), (2, 1, 0), (3, 1, 1)]
+
+    def test_custom_grid_parameters_compute_asymmetric_positions(self):
+        result = asyncio.run(
+            debug_positions_route(
+                rows=2,
+                cols=3,
+                box_width_mm=80.0,
+                box_depth_mm=120.0,
+                box_height_mm=40.0,
+                pallet_origin_x_mm=10.0,
+                pallet_origin_y_mm=20.0,
+                pallet_origin_z_mm=30.0,
+                spacing_mm=5.0,
+            )
+        )
+
+        expected = calculate_place_positions(
+            rows=2,
+            cols=3,
+            box_size_mm=(80.0, 120.0, 40.0),
+            pallet_origin_mm=(10.0, 20.0, 30.0),
+            spacing_mm=5.0,
+        )
+        assert result["total_positions"] == 6
+        assert [
+            (p["x_mm"], p["y_mm"], p["z_mm"]) for p in result["positions"]
+        ] == expected
+
+    def test_invalid_grid_input_returns_400(self):
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(debug_positions_route(rows=0))
+        assert exc_info.value.status_code == 400
+

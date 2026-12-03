@@ -5,11 +5,12 @@ Palletizer API Routes
 FastAPI routes for palletizer control.
 """
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 import numpy as np
 from pydantic import BaseModel, Field
-from typing import Optional
+from typing import Annotated, Optional
 
+from palletizer.grid import calculate_place_positions
 from transforms.coordinate import camera_to_robot, robot_to_camera
 
 router = APIRouter()
@@ -163,14 +164,60 @@ async def simulate_vision_detection(detection: VisionDetection):
 # ============================================================================
 
 @router.get("/debug/positions")
-async def get_calculated_positions():
+async def get_calculated_positions(
+    rows: Annotated[int, Query(ge=1, le=10, description="Number of rows in the grid")] = 2,
+    cols: Annotated[int, Query(ge=1, le=10, description="Number of columns in the grid")] = 2,
+    box_width_mm: Annotated[float, Query(gt=0, description="Box width in mm (X direction)")] = 100.0,
+    box_depth_mm: Annotated[float, Query(gt=0, description="Box depth in mm (Y direction)")] = 100.0,
+    box_height_mm: Annotated[float, Query(gt=0, description="Box height in mm (Z direction)")] = 50.0,
+    pallet_origin_x_mm: Annotated[float, Query(description="Pallet origin X in mm")] = 400.0,
+    pallet_origin_y_mm: Annotated[float, Query(description="Pallet origin Y in mm")] = -200.0,
+    pallet_origin_z_mm: Annotated[float, Query(description="Pallet origin Z in mm")] = 100.0,
+    spacing_mm: Annotated[float, Query(ge=0, description="Gap between adjacent boxes in mm")] = 10.0,
+):
     """
     Debug endpoint: Get all calculated place positions.
     
     Useful for verifying grid calculations without running the full sequence.
     """
-    
-    raise HTTPException(status_code=501, detail="Not implemented")
+    try:
+        positions = calculate_place_positions(
+            rows=rows,
+            cols=cols,
+            box_size_mm=(box_width_mm, box_depth_mm, box_height_mm),
+            pallet_origin_mm=(pallet_origin_x_mm, pallet_origin_y_mm, pallet_origin_z_mm),
+            spacing_mm=spacing_mm,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "rows": rows,
+        "cols": cols,
+        "spacing_mm": float(spacing_mm),
+        "box_size_mm": {
+            "width_mm": float(box_width_mm),
+            "depth_mm": float(box_depth_mm),
+            "height_mm": float(box_height_mm),
+        },
+        "pallet_origin_mm": {
+            "x_mm": float(pallet_origin_x_mm),
+            "y_mm": float(pallet_origin_y_mm),
+            "z_mm": float(pallet_origin_z_mm),
+        },
+        "total_positions": len(positions),
+        "positions": [
+            {
+                "index": idx,
+                "row": idx // cols,
+                "col": idx % cols,
+                "x_mm": x,
+                "y_mm": y,
+                "z_mm": z,
+            }
+            for idx, (x, y, z) in enumerate(positions)
+        ],
+    }
 
 
 @router.post("/debug/transform")
