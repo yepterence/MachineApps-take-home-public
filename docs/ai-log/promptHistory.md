@@ -47,3 +47,19 @@ Paste earlier prompts here as B1, B2, … with `(backfilled)` in the heading. Li
 - **Intent:** Implement build_rotation_matrix, build_homogeneous_transform, and unit tests per Coordinate Transform Builders Plan
 - **Outcome:** Implemented build_rotation_matrix and build_homogeneous_transform in backend/transforms/coordinate.py and added backend/tests/test_coordinate.py; 26/26 pytest tests pass in local venv.
 - **Verified by me:**
+
+## 6 — 2026-12-03 06:52
+
+- **Tool:** Cursor
+- **Model:** Gemini 4 Neon
+- **Intent:** Implement build_inverse_transform, camera_to_robot, and robot_to_camera using homogeneous transforms, plus unit tests
+- **Outcome:** Implemented build_inverse_transform, camera_to_robot, and robot_to_camera in backend/transforms/coordinate.py and added tests in backend/tests/test_coordinate.py; 43/43 pytest tests pass in local venv.
+- **Verified by me:**
+
+## 7 — 2026-12-03 09:36
+
+- **Tool:** Cursor
+- **Model:** Gemini 4 Neon
+- **Intent:** Implement /debug/transform endpoint in routes.py to exercise camera_to_robot and robot_to_camera
+- **Outcome:** Implemented POST /palletizer/debug/transform in backend/api/routes.py and added backend/tests/test_routes.py; 46/46 pytest tests pass in local venv.
+- **Verified by me:**

@@ -4,8 +4,13 @@ import numpy as np
 import pytest
 
 from transforms.coordinate import (
+    CAMERA_ORIENTATION_DEG,
+    CAMERA_POSITION_MM,
     build_homogeneous_transform,
+    build_inverse_transform,
     build_rotation_matrix,
+    camera_to_robot,
+    robot_to_camera,
 )
 
 
@@ -120,3 +125,88 @@ class TestBuildHomogeneousTransform:
     def test_invalid_translation_shape_raises(self, bad_trans):
         with pytest.raises(ValueError, match="translation"):
             build_homogeneous_transform(np.eye(3), bad_trans)
+
+
+class TestBuildInverseTransform:
+    def test_inverse_cancels_forward_transform(self):
+        rot = build_rotation_matrix(*np.deg2rad(CAMERA_ORIENTATION_DEG))
+        transform = build_homogeneous_transform(rot, CAMERA_POSITION_MM)
+
+        inv_transform = build_inverse_transform(transform)
+
+        assert inv_transform.shape == (4, 4)
+        assert inv_transform.dtype == np.float64
+        np.testing.assert_allclose(transform @ inv_transform, np.eye(4), atol=1e-12)
+        np.testing.assert_allclose(inv_transform @ transform, np.eye(4), atol=1e-12)
+        np.testing.assert_allclose(inv_transform, np.linalg.inv(transform), atol=1e-12)
+
+    def test_does_not_mutate_input(self):
+        transform = build_homogeneous_transform(np.eye(3), [10.0, 20.0, 30.0])
+        orig = transform.copy()
+
+        _ = build_inverse_transform(transform)
+        np.testing.assert_allclose(transform, orig)
+
+    @pytest.mark.parametrize(
+        "bad_transform",
+        [
+            np.eye(3),
+            np.zeros((4, 3)),
+            np.array(
+                [
+                    [1.0, 0.0, 0.0, 1.0],
+                    [0.0, 1.0, 0.0, 2.0],
+                    [0.0, 0.0, 1.0, 3.0],
+                    [0.0, 0.0, 0.0, 2.0],
+                ]
+            ),
+            build_homogeneous_transform(2.0 * np.eye(3), [1.0, 2.0, 3.0]),
+        ],
+    )
+    def test_invalid_transform_raises(self, bad_transform):
+        with pytest.raises(ValueError):
+            build_inverse_transform(bad_transform)
+
+
+class TestCameraAndRobotTransforms:
+    def test_camera_origin_maps_to_mounting_position(self):
+        robot_pt = camera_to_robot(np.array([0.0, 0.0, 0.0]))
+        np.testing.assert_allclose(robot_pt, CAMERA_POSITION_MM, atol=1e-12)
+
+    def test_mounting_position_maps_back_to_camera_origin(self):
+        cam_pt = robot_to_camera(CAMERA_POSITION_MM)
+        np.testing.assert_allclose(cam_pt, [0.0, 0.0, 0.0], atol=1e-12)
+
+    def test_camera_to_robot_matches_rotation_plus_translation(self):
+        rot = build_rotation_matrix(*np.deg2rad(CAMERA_ORIENTATION_DEG))
+        for point in ([50.0, -30.0, 0.0], [120.0, 45.0, 100.0]):
+            expected = rot @ np.array(point) + CAMERA_POSITION_MM
+            actual = camera_to_robot(np.array(point))
+            np.testing.assert_allclose(actual, expected, atol=1e-12)
+
+    @pytest.mark.parametrize(
+        "point_cam",
+        [
+            [50.0, -30.0, 0.0],
+            [120.0, 45.0, 0.0],
+            [-25.0, 80.0, 0.0],
+            [90.0, -60.0, 250.0],
+        ],
+    )
+    def test_round_trip_camera_robot_camera(self, point_cam):
+        robot_pt = camera_to_robot(np.array(point_cam))
+        recovered = robot_to_camera(robot_pt)
+        np.testing.assert_allclose(recovered, point_cam, atol=1e-12)
+
+    def test_round_trip_robot_camera_robot(self):
+        point_robot = np.array([420.0, -180.0, 150.0])
+        cam_pt = robot_to_camera(point_robot)
+        recovered = camera_to_robot(cam_pt)
+        np.testing.assert_allclose(recovered, point_robot, atol=1e-12)
+
+    @pytest.mark.parametrize("bad_point", [[1.0, 2.0], [1.0, 2.0, 3.0, 4.0], [[1.0, 2.0, 3.0]]])
+    def test_invalid_point_shape_raises(self, bad_point):
+        with pytest.raises(ValueError, match="point_camera"):
+            camera_to_robot(np.array(bad_point))
+        with pytest.raises(ValueError, match="point_robot"):
+            robot_to_camera(np.array(bad_point))

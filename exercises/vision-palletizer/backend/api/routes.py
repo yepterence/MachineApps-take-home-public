@@ -6,8 +6,11 @@ FastAPI routes for palletizer control.
 """
 
 from fastapi import APIRouter, HTTPException
+import numpy as np
 from pydantic import BaseModel, Field
 from typing import Optional
+
+from transforms.coordinate import camera_to_robot, robot_to_camera
 
 router = APIRouter()
 
@@ -175,7 +178,34 @@ async def test_transform(detection: VisionDetection):
     """
     Debug endpoint: Test coordinate transformation.
     
-    Transforms the input coordinates and returns both camera and robot frame values.
-    Useful for verifying transformation math.
+    Transforms the input coordinates from camera frame to robot base frame
+    and round-trips back to camera frame to verify transformation math.
     """
-    raise HTTPException(status_code=501, detail="Not implemented")
+    camera_point = np.array([detection.x_mm, detection.y_mm, detection.z_mm], dtype=float)
+    if not np.all(np.isfinite(camera_point)):
+        raise HTTPException(status_code=400, detail="Detection coordinates must be finite numbers")
+
+    try:
+        robot_point = camera_to_robot(camera_point)
+        round_trip_camera = robot_to_camera(robot_point)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "camera_frame_mm": {
+            "x_mm": float(camera_point[0]),
+            "y_mm": float(camera_point[1]),
+            "z_mm": float(camera_point[2]),
+        },
+        "robot_frame_mm": {
+            "x_mm": float(robot_point[0]),
+            "y_mm": float(robot_point[1]),
+            "z_mm": float(robot_point[2]),
+        },
+        "round_trip_camera_mm": {
+            "x_mm": float(round_trip_camera[0]),
+            "y_mm": float(round_trip_camera[1]),
+            "z_mm": float(round_trip_camera[2]),
+        },
+        "round_trip_error_mm": float(np.linalg.norm(round_trip_camera - camera_point)),
+    }
