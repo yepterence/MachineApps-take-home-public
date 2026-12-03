@@ -50,7 +50,6 @@ Problem: `build_rotation_matrix` and `camera_to_robot` raise `NotImplementedErro
 - Given roll=15°, pitch=-10°, yaw=45°, when `build_rotation_matrix` is called, then it returns an orthonormal 3x3 matrix (R·Rᵀ ≈ I, det ≈ 1).
 - Given a detection point in camera frame, when `camera_to_robot` is called, then it returns `R @ point + translation` using the mounting spec constants.
 - Given a point that is not length-3, when `camera_to_robot` is called, then it raises `ValueError`.
-- Current Assumption that home position is  [0.0, -0.4, 0.4, 0.0, 3.14159, 0.0] (derived from get_tcp_pose())
 Files: `backend/transforms/coordinate.py`
 Size: M
 

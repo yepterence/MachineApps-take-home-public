@@ -22,7 +22,37 @@ def build_rotation_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
     Returns:
         3x3 rotation matrix
     """
-    raise NotImplementedError("build_rotation_matrix")
+    cr, sr = np.cos(roll), np.sin(roll)
+    cp, sp = np.cos(pitch), np.sin(pitch)
+    cy, sy = np.cos(yaw), np.sin(yaw)
+
+    rx = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.0, cr, -sr],
+            [0.0, sr, cr],
+        ],
+        dtype=float,
+    )
+    ry = np.array(
+        [
+            [cp, 0.0, sp],
+            [0.0, 1.0, 0.0],
+            [-sp, 0.0, cp],
+        ],
+        dtype=float,
+    )
+    rz = np.array(
+        [
+            [cy, -sy, 0.0],
+            [sy, cy, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=float,
+    )
+
+    # Intrinsic Z -> Y -> X composition post-multiplies each subsequent axis rotation.
+    return rz @ ry @ rx
 
 
 def camera_to_robot(point_camera: np.ndarray) -> np.ndarray:
@@ -65,4 +95,17 @@ def build_homogeneous_transform(
     Returns:
         4x4 homogeneous transformation matrix
     """
-    raise NotImplementedError("build_homogeneous_transform")
+    rot = np.asarray(rotation, dtype=float)
+    trans = np.asarray(translation, dtype=float)
+
+    if rot.shape != (3, 3):
+        raise ValueError(f"rotation must have shape (3, 3), got {rot.shape}")
+    if trans.shape not in {(3,), (3, 1)}:
+        raise ValueError(
+            f"translation must have shape (3,) or (3, 1), got {trans.shape}"
+        )
+
+    transform = np.eye(4, dtype=float)
+    transform[:3, :3] = rot
+    transform[:3, 3] = trans.reshape(3)
+    return transform

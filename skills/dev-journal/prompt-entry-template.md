@@ -1,7 +1,7 @@
 # Prompt entry template
 
 ```markdown
-## N — YYYY-MM-DD HH:MM
+## N — YYYY-MM-DD
 
 - **Tool:** Cursor
 - **Model:** <model or unknown>

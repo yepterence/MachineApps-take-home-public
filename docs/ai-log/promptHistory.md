@@ -18,9 +18,6 @@ Paste earlier prompts here as B1, B2, … with `(backfilled)` in the heading. Li
 
 
 ```
-
-## 2 — 2026-12-02
-
 - **Tool:** Cursor
 - **Model:** unknown
 - **Intent:** Resolve setup contradictions
@@ -30,3 +27,23 @@ Paste earlier prompts here as B1, B2, … with `(backfilled)` in the heading. Li
 ```
 1. keep venv, 2. unit tests for now, until explicit type check requested. 3. Ai agent is going to be cursor. 
 ```
+
+- **Tool:** Cursor
+- **Model:** GPT-5.6 Sol
+- **Intent:** Update dev-journal note formatting to match the existing work-note style
+- **Outcome:** Updated dev-journal instructions, rules, and note template to use concise nested bullets; added request logs; tests not run (documentation only).
+- **Verified by me:**
+
+- **Tool:** Cursor
+- **Model:** Gemini 4 Neon
+- **Intent:** Learn about rotational matrix and homogenous transforms and workflow around it.
+- **Outcome:** Learned about workflow and how these matrices are calculated and why.
+- **Verified by me:**
+
+## 5 — 2026-12-03 00:36
+
+- **Tool:** Cursor
+- **Model:** Gemini 4 Neon
+- **Intent:** Implement build_rotation_matrix, build_homogeneous_transform, and unit tests per Coordinate Transform Builders Plan
+- **Outcome:** Implemented build_rotation_matrix and build_homogeneous_transform in backend/transforms/coordinate.py and added backend/tests/test_coordinate.py; 26/26 pytest tests pass in local venv.
+- **Verified by me:**

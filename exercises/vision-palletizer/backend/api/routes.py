@@ -166,6 +166,7 @@ async def get_calculated_positions():
     
     Useful for verifying grid calculations without running the full sequence.
     """
+    
     raise HTTPException(status_code=501, detail="Not implemented")
 
 
