@@ -79,3 +79,18 @@ Paste earlier prompts here as B1, B2, … with `(backfilled)` in the heading. Li
 - **Intent:** Wire GET /debug/positions in routes.py to palletizer.grid.calculate_place_positions with tests
 - **Outcome:** Wired GET /palletizer/debug/positions in backend/api/routes.py to palletizer.grid.calculate_place_positions and added route tests in backend/tests/test_routes.py; 84/84 pytest tests pass in Docker backend container (6/6 in test_routes.py).
 - **Verified by me:**
+
+## 10 — 2026-12-03
+
+- **Tool:** Cursor
+- **Model:** Gemini 4 Neon
+- **Intent:** Implement T4 MotionController primitives, strict vertical-only moveL guard, and home/pick/place sequences with TDD tests
+- **Outcome:** Implemented MotionController primitives and home/pick/place sequences in backend/robot/motion.py and added backend/tests/test_motion.py; 126/126 pytest tests pass in Docker backend container (42/42 in test_motion.py).
+- **Verified by me:**
+## 11 — 2026-12-04
+
+- **Tool:** Cursor
+- **Model:** unknown
+- **Intent:** Add logging module (file+console, rotating 10MB) and replace prints/log restrictions in robot/motion.py
+- **Outcome:** Added backend/app_logging.py (rotating 10MB logs/app.log + console), wired in main.py, replaced prints with logging and added error logs for refusals/aborts in robot/motion.py, tests moved to caplog; 129/129 pass in Docker.
+- **Verified by me:**

@@ -152,3 +152,5 @@ Thumbs.db
 # MISC
 # skills in this folder are dupes of .cursor created by claude
 .claude/
+# Application logs
+logs/

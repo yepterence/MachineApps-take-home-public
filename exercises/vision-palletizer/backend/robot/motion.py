@@ -5,10 +5,14 @@ Motion Controller
 Implements robot motion commands for pick and place operations.
 """
 
-from typing import Optional
+import logging
+import math
+from typing import Optional, Sequence
 import numpy as np
 
 from .connection import RobotConnection
+
+logger = logging.getLogger(__name__)
 
 
 class MotionController:
@@ -21,10 +25,15 @@ class MotionController:
     """
     
     # Safety parameters
-    APPROACH_HEIGHT_OFFSET = 0.100  # 100mm above pick/place position
-    DEFAULT_VELOCITY = 0.5          # m/s
-    DEFAULT_ACCELERATION = 0.5      # m/s²
-    
+    MIN_APPROACH_HEIGHT_OFFSET = 0.050  # 50mm minimum spec clearance
+    APPROACH_HEIGHT_OFFSET = 0.100      # 100mm above pick/place position
+    DEFAULT_VELOCITY = 0.5              # m/s
+    DEFAULT_ACCELERATION = 0.5          # m/s²
+    DEFAULT_JOINT_VELOCITY = 1.0        # rad/s
+    DEFAULT_JOINT_ACCELERATION = 1.0    # rad/s²
+    LINEAR_XY_TOLERANCE_M = 1e-3        # 1mm max lateral delta for strict vertical moveL
+    DEFAULT_ORIENTATION = [2.019, -2.407, 0.0] # orientation confirmed from ursim
+    HOME_JOINTS = [-0.0873, -1.7453, -1.5708, -1.396263, 1.5708, 0.0873] # derived from ursim joint
     def __init__(self, connection: RobotConnection):
         """
         Initialize motion controller.
@@ -34,6 +43,96 @@ class MotionController:
         """
         self.connection = connection
         self._gripper_closed = False
+        self._mock_tcp_pose: Optional[list[float]] = None
+
+    @staticmethod
+    def _validate_vector(
+        values: Sequence[float],
+        expected_len: int,
+        name: str,
+    ) -> list[float]:
+        """Validate a fixed-length finite numeric vector and return list[float]."""
+        try:
+            items = list(values)
+        except TypeError as exc:
+            raise ValueError(f"{name} must be a sequence of {expected_len} numbers") from exc
+
+        if len(items) != expected_len:
+            raise ValueError(f"{name} must have length {expected_len}, got {len(items)}")
+
+        result: list[float] = []
+        for value in items:
+            if isinstance(value, (bool, np.bool_)):
+                raise ValueError(f"{name} elements must be finite numbers, not bool")
+            try:
+                fval = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} elements must be finite numbers") from exc
+            if not math.isfinite(fval):
+                raise ValueError(f"{name} elements must be finite numbers")
+            result.append(fval)
+        return result
+
+    @staticmethod
+    def _validate_motion_params(
+        velocity: float,
+        acceleration: float,
+    ) -> tuple[float, float]:
+        """Validate positive finite velocity and acceleration."""
+        validated: list[float] = []
+        for name, value in (("velocity", velocity), ("acceleration", acceleration)):
+            if isinstance(value, (bool, np.bool_)):
+                raise ValueError(f"{name} must be a positive finite number, not bool")
+            try:
+                fval = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} must be a positive finite number") from exc
+            if not math.isfinite(fval) or fval <= 0.0:
+                raise ValueError(f"{name} must be a positive finite number")
+            validated.append(fval)
+        return validated[0], validated[1]
+
+    def _validate_approach_offset(self) -> float:
+        """Ensure configured approach clearance meets the >= 50mm safety requirement."""
+        offset = self.APPROACH_HEIGHT_OFFSET
+        if isinstance(offset, (bool, np.bool_)):
+            raise ValueError("APPROACH_HEIGHT_OFFSET must be a finite number >= 0.050 m")
+        try:
+            fval = float(offset)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("APPROACH_HEIGHT_OFFSET must be a finite number >= 0.050 m") from exc
+        if not math.isfinite(fval) or fval < self.MIN_APPROACH_HEIGHT_OFFSET:
+            logger.error(
+                "Motion refused: APPROACH_HEIGHT_OFFSET %s m is below minimum %s m",
+                fval,
+                self.MIN_APPROACH_HEIGHT_OFFSET,
+            )
+            raise ValueError(
+                f"APPROACH_HEIGHT_OFFSET ({fval}) must be >= {self.MIN_APPROACH_HEIGHT_OFFSET} m"
+            )
+        return fval
+
+    def _build_pose(
+        self,
+        position: Sequence[float],
+        orientation: Optional[Sequence[float]] = None,
+    ) -> list[float]:
+        """Build a validated 6-DOF pose [x, y, z, rx, ry, rz] in meters and radians."""
+        pos = self._validate_vector(position, 3, "position")
+        ori = (
+            self.get_default_orientation()
+            if orientation is None
+            else self._validate_vector(orientation, 3, "orientation")
+        )
+        return pos + ori
+
+    def _get_current_tcp_pose(self) -> list[float]:
+        """Return current TCP pose, tracking simulated pose in mock mode."""
+        if self.connection.is_mock_mode():
+            if self._mock_tcp_pose is None:
+                self._mock_tcp_pose = list(self.connection.get_tcp_pose())
+            return list(self._mock_tcp_pose)
+        return list(self.connection.get_tcp_pose())
     
     def move_to_home(self) -> bool:
         """
@@ -42,7 +141,51 @@ class MotionController:
         Returns:
             True if move completed successfully.
         """
-        raise NotImplementedError("move_to_home")
+        return self._move_joint(list(self.HOME_JOINTS))
+
+    def _execute_pick_or_place(
+        self,
+        position: Sequence[float],
+        orientation: Optional[Sequence[float]],
+        *,
+        close_on_target: bool,
+    ) -> bool:
+        """Execute approach -> vertical descend -> gripper action -> vertical retract."""
+        approach_offset = self._validate_approach_offset()
+        target_pose = self._build_pose(position, orientation)
+        approach_pose = list(target_pose)
+        approach_pose[2] += approach_offset
+
+        action = "pick" if close_on_target else "place"
+        logger.info("Starting %s at %s", action, target_pose[:3])
+
+        if close_on_target and self._gripper_closed:
+            logger.info("Gripper closed before pick; opening first")
+            if not self.open_gripper():
+                logger.error("Aborting %s: failed to open gripper before approach", action)
+                return False
+
+        if not self._move_joint_ik(approach_pose):
+            # read ursim for actual pose when pickup failed
+            actual_q = self._get_actual_q_safe()
+            logger.error("Aborting %s: approach move to %s failed. Actual Q: %s", action, approach_pose[:3], actual_q)
+            return False
+
+        if not self._move_linear(target_pose):
+            logger.error("Aborting %s: descent to %s failed", action, target_pose[:3])
+            return False
+
+        gripper_ok = self.close_gripper() if close_on_target else self.open_gripper()
+        if not gripper_ok:
+            logger.error("Aborting %s: gripper %s failed", action, "close" if close_on_target else "open")
+            return False
+
+        if not self._move_linear(approach_pose):
+            logger.error("Aborting %s: retract to %s failed", action, approach_pose[:3])
+            return False
+
+        logger.info("Completed %s at %s", action, target_pose[:3])
+        return True
     
     def move_to_pick(
         self,
@@ -60,7 +203,11 @@ class MotionController:
         Returns:
             True if pick completed successfully.
         """
-        raise NotImplementedError("move_to_pick")
+        return self._execute_pick_or_place(
+            position,
+            orientation,
+            close_on_target=True,
+        )
     
     def move_to_place(
         self,
@@ -78,7 +225,11 @@ class MotionController:
         Returns:
             True if place completed successfully.
         """
-        raise NotImplementedError("move_to_place")
+        return self._execute_pick_or_place(
+            position,
+            orientation,
+            close_on_target=False,
+        )
     
     def open_gripper(self) -> bool:
         """
@@ -88,7 +239,7 @@ class MotionController:
             True if gripper opened successfully.
         """
         self._gripper_closed = False
-        print("[MOCK] Gripper opened")
+        logger.info("[MOCK] Gripper opened")
         return True
     
     def close_gripper(self) -> bool:
@@ -99,7 +250,7 @@ class MotionController:
             True if gripper closed successfully.
         """
         self._gripper_closed = True
-        print("[MOCK] Gripper closed")
+        logger.info("[MOCK] Gripper closed")
         return True
     
     def _move_linear(
@@ -119,17 +270,42 @@ class MotionController:
         Returns:
             True if move completed.
         """
+        target = self._validate_vector(pose, 6, "pose")
+        vel, acc = self._validate_motion_params(velocity, acceleration)
+
+        # Restrict moveL to vertical motion so lateral sweeps cannot occur at low Z.
+        current = self._get_current_tcp_pose()
+        lateral_delta = math.hypot(target[0] - current[0], target[1] - current[1])
+        if lateral_delta > self.LINEAR_XY_TOLERANCE_M:
+            logger.error(
+                "moveL refused: lateral XY delta %.4f m exceeds %.4f m (current %s -> target %s)",
+                lateral_delta,
+                self.LINEAR_XY_TOLERANCE_M,
+                current[:2],
+                target[:2],
+            )
+            raise ValueError(
+                f"_move_linear forbids lateral XY motion "
+                f"({lateral_delta:.4f} m > {self.LINEAR_XY_TOLERANCE_M:.4f} m); "
+                f"use _move_joint_ik for lateral transit"
+            )
+
         if self.connection.is_mock_mode():
-            print(f"[MOCK] moveL to {pose[:3]}")
+            self._mock_tcp_pose = list(target)
+            logger.info("MOCK moveL to %s", target[:3])
             return True
-        
-        raise NotImplementedError("_move_linear")
+
+        ctrl = self.connection.control
+        if ctrl is None:
+            logger.error("moveL not sent: robot control interface unavailable")
+            return False
+        return bool(ctrl.moveL(target, vel, acc))
     
     def _move_joint(
         self,
         joints: list[float],
-        velocity: float = 1.0,
-        acceleration: float = 1.0,
+        velocity: float = DEFAULT_JOINT_VELOCITY,
+        acceleration: float = DEFAULT_JOINT_ACCELERATION,
     ) -> bool:
         """
         Execute joint move to target configuration.
@@ -142,11 +318,52 @@ class MotionController:
         Returns:
             True if move completed.
         """
+        target = self._validate_vector(joints, 6, "joints")
+        vel, acc = self._validate_motion_params(velocity, acceleration)
+
         if self.connection.is_mock_mode():
-            print(f"[MOCK] moveJ to {joints}")
+            logger.info("MOCK moveJ to %s", target)
             return True
-        
-        raise NotImplementedError("_move_joint")
+
+        ctrl = self.connection.control
+        if ctrl is None:
+            logger.error("moveJ not sent: robot control interface unavailable")
+            return False
+        return bool(ctrl.moveJ(target, vel, acc))
+
+    def _move_joint_ik(
+        self,
+        pose: list[float],
+        velocity: float = DEFAULT_JOINT_VELOCITY,
+        acceleration: float = DEFAULT_JOINT_ACCELERATION,
+    ) -> bool:
+        """
+        Execute joint-space move to a Cartesian target pose via inverse kinematics.
+
+        Used for safe transit and tool reorientation to approach/home poses
+        without executing Cartesian lateral sweeps.
+
+        Args:
+            pose: [x, y, z, rx, ry, rz] target pose in meters and radians
+            velocity: Joint velocity in rad/s
+            acceleration: Joint acceleration in rad/s²
+
+        Returns:
+            True if move completed.
+        """
+        target = self._validate_vector(pose, 6, "pose")
+        vel, acc = self._validate_motion_params(velocity, acceleration)
+
+        if self.connection.is_mock_mode():
+            self._mock_tcp_pose = list(target)
+            logger.info("MOCK moveJ_IK to %s", target[:3])
+            return True
+
+        ctrl = self.connection.control
+        if ctrl is None:
+            logger.error("moveJ_IK not sent: robot control interface unavailable")
+            return False
+        return bool(ctrl.moveJ_IK(target, vel, acc))
     
     def get_default_orientation(self) -> list[float]:
         """

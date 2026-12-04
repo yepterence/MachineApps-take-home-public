@@ -8,8 +8,11 @@ FastAPI application for coordinating UR5e robot palletizing operations.
 from fastapi import FastAPI
 from contextlib import asynccontextmanager
 
+from app_logging import setup_logging
 from robot.connection import RobotConnection
 from api.routes import router as palletizer_router
+
+setup_logging()
 
 
 # Global robot connection instance
