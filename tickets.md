@@ -30,6 +30,14 @@ def move_to_place(self, position: list[float], orientation: Optional[list[float]
 on_enter_homing(self, _)    # drives move_to_home -> trigger('finished_homing')
 on_enter_picking(self, _)  # drives move_to_pick  -> trigger('finished_picking')
 on_enter_placing(self, _)  # drives move_to_place -> trigger('finished_placing' | 'cycle_complete')
+def resume(self) -> bool    # IDLE -> PLACING from persisted progress (T15)
+
+# palletizer/place_tracker.py (T14) — local JSON file of filled slots on the current pallet
+class PlaceTracker:
+    def load(self) -> Optional[PalletProgress]   # None if no file / empty
+    def record_place(self, index: int, position_mm: tuple[float, float, float]) -> None
+    def clear(self) -> None
+# PalletProgress: grid config (rows, cols, box_size_mm, pallet_origin_mm, spacing_mm) + filled slot indices
 
 # api/routes.py (FastAPI, already stubbed with request/response models)
 POST /palletizer/configure  (PalletConfig)      -> ConfigResponse
@@ -38,6 +46,7 @@ POST /palletizer/stop                           -> CommandResponse
 POST /palletizer/reset                          -> CommandResponse
 GET  /palletizer/status                         -> StatusResponse
 POST /palletizer/vision/detect (VisionDetection)-> CommandResponse
+POST /palletizer/resume                         -> CommandResponse   (T15)
 GET  /palletizer/debug/positions
 POST /palletizer/debug/transform (VisionDetection)
 ```
@@ -102,11 +111,11 @@ Size: S
 ### T7 — FAULT recovery and graceful stop
 Depends on: T5, T6
 Problem: Confirm `reset()` and `stop()` behave correctly once real transitions (T5/T6) can actually enter `FAULT` and running states.
-- Given the machine is in `FAULT`, when `reset()` is called, then state becomes `IDLE` and `error_message` is cleared.
-- Given the machine is mid-cycle (`HOMING`/`PICKING`/`PLACING`), when `stop()` is called, then it transitions to `IDLE` without raising.
+- Given the machine is in `FAULT`, when `reset()` is called, then `error_message` is cleared, the arm homes via `HOMING`, and state ends in `IDLE` without starting a cycle (a failed home faults again). Same from `IDLE` after a stop. (decision: user, 2026-12-05)
+- Given the machine is mid-cycle (`HOMING`/`PICKING`/`PLACING`), when `stop()` is called, then the in-flight move is halted (async ur_rtde move + `stopJ`/`stopL`), the arm does not reach its target, and state is `IDLE` without raising. (decision: user, 2026-12-05)
 - Given `stop()` is called while already `IDLE`, when invoked, then it returns `True` as a no-op.
-Files: `backend/palletizer/state_machine.py`
-Size: S
+Files: `backend/palletizer/state_machine.py`, `backend/robot/motion.py`
+Size: M
 
 ### T8 — REST API: configure / start / stop / reset / status
 Depends on: T3, T7
@@ -164,6 +173,26 @@ Files: `backend/palletizer/grid.py`, `backend/api/routes.py`
 Size: S
 → Satisfies **Bonus #14** (links back to T3).
 
+### T14 — Persist successful place operations to a pallet tracker file
+Depends on: T6
+Problem: `current_box_index` lives only in memory, so a stop, fault or restart mid-pallet loses which slots are already filled. Record each successful place in a local file for the current pallet, and clear it when the pallet is full.
+- Given `move_to_place` succeeds for slot `i`, when PLACING advances, then the tracker file records slot `i` with its position and grid config, and an INFO log line names the slot.
+- Given the last slot is placed, when `cycle_complete` fires, then the tracker file is cleared.
+- Given `move_to_place` fails or the result is dropped as stale, when PLACING ends, then the tracker file is unchanged (error path).
+Files: `backend/palletizer/place_tracker.py` (new), `backend/palletizer/state_machine.py`, `backend/tests/test_place_tracker.py` (new)
+Size: S
+→ Covers **Bonus #15 (user-added)**, part 1 of 2, see T15.
+
+### T15 — Resume a pallet from IDLE straight into PLACING
+Depends on: T7, T14
+Problem: After an interrupted cycle where the gripper still holds a box, the operator has made the cell safe and reset the fault, and the machine is in `IDLE`. `resume()` should load the tracker file and place the held box into the next unfilled slot without re-homing or re-picking.
+- Given `IDLE` and a tracker file with filled slots `0..k-1` that matches the current grid config, when `resume()` is called, then the machine enters `PLACING` with `current_box_index = k`, places into slot `k`, and continues the normal cycle.
+- Given no tracker file, or one whose grid config doesn't match, when `resume()` is called, then it returns `False`, the state stays `IDLE`, and no motion is sent (error path).
+- Given state is not `IDLE` (e.g. still `FAULT`), when `resume()` is called, then it returns `False` without a transition.
+Files: `backend/palletizer/state_machine.py`, `backend/api/routes.py`, `backend/tests/test_state_machine.py`
+Size: M
+→ Completes **Bonus #15 (user-added)**.
+
 ## 4. Coverage check
 
 | README requirement | Ticket(s) |
@@ -182,6 +211,7 @@ Size: S
 | Bonus #12 Target positions validated against workspace | T12 |
 | Bonus #13 Unit tests verify transformation math | T10 |
 | Bonus #14 Calculated positions logged/visualized | T13 |
+| Bonus #15 (user-added, not in README) Place tracker file + resume into PLACING | T14, T15 |
 
 ## 5. Open questions
 
@@ -225,4 +255,25 @@ CONFIRM (product intent/authority): Is the camera a stationary mount at the fixe
 Default if unconfirmed: Stationary mount — the camera pose in the README is a fixed constant used to build a single, static T_base_to_camera transform; no re-sensing or visibility constraint during arm motion.
 Blocks: T1, T4, T5
 Answer: Proceeding with default (stationary mount, fixed T_base_to_camera) pending proctor confirmation — unblocks T1/T4/T5 to start. (from: user, 2026-12-02, not yet confirmed by proctor — revisit if answer differs)
+```
+
+```text
+CONFIRM (product intent/authority): Mandatory #4 says the robot homes on startup/reset. Should resume() go IDLE -> PLACING directly with the held box (no homing), or home first while still holding the payload and then place?
+Default if unconfirmed: Go IDLE -> PLACING directly; the approach move to the slot's approach height is the first motion.
+Blocks: T15
+Answer: ___ (from: ___)
+```
+
+```text
+CONFIRM (product intent/authority): How does the system know the gripper still holds a box and that resuming is safe? Nothing reports payload today (the gripper is mocked).
+Default if unconfirmed: The operator's explicit resume() call (or POST /resume) is the confirmation that a box is held and the cell is safe; no sensor check.
+Blocks: T15
+Answer: ___ (from: ___)
+```
+
+```text
+CONFIRM (product intent/authority): Where does the tracker file live, and what happens if it is present when the operator calls configure() with a different grid or start() for a fresh pallet?
+Default if unconfirmed: JSON at backend/data/pallet_progress.json (overridable by env var); configure()/start() leave it alone, and resume() refuses when the stored grid config differs from the current one.
+Blocks: T14, T15
+Answer: ___ (from: ___)
 ```

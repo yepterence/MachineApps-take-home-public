@@ -94,3 +94,67 @@ Paste earlier prompts here as B1, B2, … with `(backfilled)` in the heading. Li
 - **Intent:** Add logging module (file+console, rotating 10MB) and replace prints/log restrictions in robot/motion.py
 - **Outcome:** Added backend/app_logging.py (rotating 10MB logs/app.log + console), wired in main.py, replaced prints with logging and added error logs for refusals/aborts in robot/motion.py, tests moved to caplog; 129/129 pass in Docker.
 - **Verified by me:**
+
+## 12 — 2026-12-04
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** Compare implementation approaches for T5; chose async spawn + context-sourced detections (prompts.log #12)
+- **Outcome:** Plan only (t5_async_state_callbacks plan); no files changed; tests not run.
+- **Verified by me:**
+
+## 13 — 2026-12-04
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** Extend T5 plan with T6 and logging incl. state-change tracking; chose FIFO detection queue (prompts.log #13)
+- **Outcome:** Plan only (updated t5_async_state_callbacks plan); no files changed; tests not run.
+- **Verified by me:**
+
+## 14 — 2026-12-04
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** Implement T5 + T6 HOMING/PICKING/PLACING async callbacks with logging per plan (prompts.log #14)
+- **Outcome:** Implemented async homing/picking/placing callbacks, detection queue, configure grid, state-change logging in backend/palletizer/state_machine.py and 21 tests in backend/tests/test_state_machine.py; 33/33 state machine tests pass in Docker, full suite 145/150 (5 test_motion.py failures pre-existing from commit 6a111b7: undefined _get_actual_q_safe).
+- **Verified by me:**
+
+## 15 — 2026-12-04
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** Add bonus tickets for a persistent place tracker and resume() from IDLE to PLACING after fault reset (prompts.log #15)
+- **Outcome:** Added T14 (place tracker file) and T15 (resume) to tickets.md with contract, coverage row Bonus #15 and 3 open questions; no code changed; tests not run.
+- **Verified by me:**
+
+## 16 — 2026-12-05
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** Add explicit PICKING state assert to homing-success test or explain why not needed (prompts.log #16)
+- **Outcome:** Added Running_picking / PICKING state asserts in backend/tests/test_state_machine.py homing-success test; 33/33 state machine tests pass in Docker.
+- **Verified by me:**
+
+## 17 — 2026-12-05
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** Clarify homing-failure test names; add motion-ceased asserts; request tests for reset-homes, stop-halts-motion and home timeout (prompts.log #17)
+- **Outcome:** Decisions: reset homes via HOMING then IDLE; stop halts via async ur_rtde moves + stopJ/stopL. Changed state_machine.py, robot/motion.py (stop_motion/clear_stop, async polling, defined _get_actual_q_safe), test_state_machine.py, test_motion.py, tickets.md T7; Docker 158/161 (3 pre-existing mock log-order failures: "[MOCK] Gripper" vs "MOCK Gripper").
+- **Verified by me:**
+
+## 18 — 2026-12-05
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** Question: can clear_stop() in _run_motion wipe a stop issued at home when a detection arrives later (prompts.log #18)
+- **Outcome:** Answered with code trace (stop -> IDLE ends the waiting pick step; clear_stop only runs for a new current step started by begin()/reset()); no files changed; tests not run.
+- **Verified by me:**
+
+## 19 — 2026-12-05
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** Split work into per-ticket commits without ticket numbers, push each, then update remaining tickets (prompts.log #19)
+- **Outcome:**
+- **Verified by me:**
