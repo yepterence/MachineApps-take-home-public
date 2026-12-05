@@ -158,3 +158,11 @@ Paste earlier prompts here as B1, B2, … with `(backfilled)` in the heading. Li
 - **Intent:** Split work into per-ticket commits without ticket numbers, push each, then update remaining tickets (prompts.log #19)
 - **Outcome:**
 - **Verified by me:**
+
+## 20 — 2026-12-05
+
+- **Tool:** Cursor
+- **Model:** Claude Sonnet 5.5
+- **Intent:** Implement remaining parts of T7 (prompts.log #20)
+- **Outcome:** Most of T7 was already in place. Added stop-while-IDLE no-op and stop-during-PLACING tests in test_state_machine.py; fixed gripper mock log text in robot/motion.py ("MOCK Gripper") to fix 3 failing tests; local venv 163 passed.
+- **Verified by me:**

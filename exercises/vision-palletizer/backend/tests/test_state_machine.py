@@ -623,6 +623,38 @@ class TestStopAndTimeout:
         assert motion.calls_named("place") == []
 
 
+class TestStopEdgeCases:
+    def test_stop_while_idle_is_noop_returning_true(self):
+        motion = FakeMotion()
+        machine = _machine(motion, rows=1, cols=1, detections=1)
+
+        assert machine.stop() is True
+        assert machine.current_state == PalletizerState.IDLE
+        assert motion.stop_calls == 0
+        assert motion.calls == []
+
+    def test_stop_during_place_halts_arm_short_of_approach_pose(self):
+        motion = FakeMotion(place=Stepping(steps=100, step_s=0.01))
+        machine = _machine(motion, rows=1, cols=1, detections=1)
+
+        async def scenario():
+            machine.begin()
+            await _wait_until(lambda: motion.calls_named("place"))
+            assert machine.stop() is True
+            await asyncio.sleep(0.05)
+            pose_after_stop = list(motion.pose)
+            await asyncio.sleep(0.1)
+            assert motion.pose == pose_after_stop
+
+        asyncio.run(scenario())
+        [(place_m,)] = motion.calls_named("place")
+        assert motion.stop_calls == 1
+        assert not np.allclose(motion.pose, _approach_pose(place_m))
+        assert machine.current_state == PalletizerState.IDLE
+        assert machine.context.error_message == ""
+        assert machine.context.current_box_index == 0
+
+
 class TestResetHomes:
     def test_stop_then_reset_homes_arm_and_returns_to_idle(self, caplog):
         caplog.set_level(logging.INFO, logger=STATE_LOGGER)

@@ -2,6 +2,8 @@
 
 import logging
 import math
+import threading
+import time
 from typing import Optional
 
 import numpy as np
@@ -11,8 +13,27 @@ from robot.connection import RobotConnection
 from robot.motion import MotionController
 
 
+class _FakeAsyncStatus:
+    """Mirrors rtde_control.AsyncOperationStatus."""
+
+    def __init__(self, running: bool, change_count: int):
+        self._running = running
+        self._change_count = change_count
+
+    def isAsyncOperationRunning(self) -> bool:
+        return self._running
+
+    def changeCount(self) -> int:
+        return self._change_count
+
+
 class _FakeRTDEControl:
-    """Fake RTDE control interface recording all motion commands."""
+    """
+    Fake RTDE control interface recording all motion commands.
+
+    Async moves complete instantly unless their method is in hold_moves, in
+    which case they keep running (pose unchanged) until stopJ/stopL.
+    """
 
     def __init__(
         self,
@@ -23,6 +44,11 @@ class _FakeRTDEControl:
         self._fail_on = fail_on or {}
         self._counts: dict[str, int] = {}
         self.calls: list[tuple[str, list[float], float, float]] = []
+        self.async_flags: list[bool] = []
+        self.hold_moves: set[str] = set()
+        self.stops: list[tuple[str, float]] = []
+        self._running = False
+        self._change_count = 0
 
     def _record_and_check(
         self,
@@ -30,29 +56,41 @@ class _FakeRTDEControl:
         target: list[float],
         velocity: float,
         acceleration: float,
+        asynchronous: bool,
     ) -> bool:
         self._counts[method] = self._counts.get(method, 0) + 1
         self.calls.append((method, list(target), velocity, acceleration))
+        self.async_flags.append(asynchronous)
         if self._fail_on.get(method) == self._counts[method]:
             return False
+        if method in self.hold_moves:
+            self._running = True
+            self._change_count += 1
+        else:
+            self._change_count += 2
         return True
+
+    def _completes(self, method: str) -> bool:
+        return method not in self.hold_moves
 
     def moveJ(
         self,
         joints: list[float],
         velocity: float = 1.0,
         acceleration: float = 1.0,
+        asynchronous: bool = False,
     ) -> bool:
-        return self._record_and_check("moveJ", joints, velocity, acceleration)
+        return self._record_and_check("moveJ", joints, velocity, acceleration, asynchronous)
 
     def moveJ_IK(
         self,
         pose: list[float],
         velocity: float = 1.0,
         acceleration: float = 1.0,
+        asynchronous: bool = False,
     ) -> bool:
-        ok = self._record_and_check("moveJ_IK", pose, velocity, acceleration)
-        if ok:
+        ok = self._record_and_check("moveJ_IK", pose, velocity, acceleration, asynchronous)
+        if ok and self._completes("moveJ_IK"):
             self._connection.current_tcp_pose = list(pose)
         return ok
 
@@ -61,11 +99,27 @@ class _FakeRTDEControl:
         pose: list[float],
         velocity: float = 0.5,
         acceleration: float = 0.5,
+        asynchronous: bool = False,
     ) -> bool:
-        ok = self._record_and_check("moveL", pose, velocity, acceleration)
-        if ok:
+        ok = self._record_and_check("moveL", pose, velocity, acceleration, asynchronous)
+        if ok and self._completes("moveL"):
             self._connection.current_tcp_pose = list(pose)
         return ok
+
+    def _stop(self, method: str, deceleration: float) -> None:
+        self.stops.append((method, deceleration))
+        if self._running:
+            self._running = False
+            self._change_count += 1
+
+    def stopJ(self, a: float = 2.0, asynchronous: bool = False) -> None:
+        self._stop("stopJ", a)
+
+    def stopL(self, a: float = 10.0, asynchronous: bool = False) -> None:
+        self._stop("stopL", a)
+
+    def getAsyncOperationProgressEx(self) -> _FakeAsyncStatus:
+        return _FakeAsyncStatus(self._running, self._change_count)
 
 
 class _FakeRobotConnection:
@@ -182,13 +236,13 @@ class TestMoveToPick:
         orig_move_ik = conn._control.moveJ_IK
         orig_move_l = conn._control.moveL
 
-        def tracked_ik(pose, vel=1.0, acc=1.0):
+        def tracked_ik(pose, vel=1.0, acc=1.0, asynchronous=False):
             events.append(("moveJ_IK", list(pose)))
-            return orig_move_ik(pose, vel, acc)
+            return orig_move_ik(pose, vel, acc, asynchronous)
 
-        def tracked_l(pose, vel=0.5, acc=0.5):
+        def tracked_l(pose, vel=0.5, acc=0.5, asynchronous=False):
             events.append(("moveL", list(pose)))
-            return orig_move_l(pose, vel, acc)
+            return orig_move_l(pose, vel, acc, asynchronous)
 
         conn._control.moveJ_IK = tracked_ik  # type: ignore[method-assign]
         conn._control.moveL = tracked_l  # type: ignore[method-assign]
@@ -500,3 +554,83 @@ class TestSafetyGuardrailsAndErrorPaths:
         assert controller.move_to_pick([0.5, 0.3, 0.2]) is False
         assert [c[0] for c in conn._control.calls] == ["moveJ_IK", "moveL", "moveL"]
         assert controller._gripper_closed is True
+
+
+def _run_in_thread(fn) -> tuple[threading.Thread, dict]:
+    result: dict = {}
+    thread = threading.Thread(target=lambda: result.setdefault("value", fn()))
+    thread.start()
+    return thread, result
+
+
+def _wait_for(predicate, timeout: float = 1.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "condition not met before timeout"
+        time.sleep(0.005)
+
+
+class TestStopMotion:
+    def test_rtde_moves_are_sent_asynchronously_so_they_can_be_stopped(self):
+        conn = _FakeRobotConnection()
+        controller = MotionController(conn)
+
+        assert controller.move_to_home() is True
+        assert controller.move_to_pick([0.5, 0.3, 0.2]) is True
+        assert conn._control.async_flags == [True, True, True, True]
+
+    def test_stop_during_approach_halts_with_stopj_and_skips_descent_and_grip(self):
+        initial = [0.0, -0.4, 0.4, 0.0, float(np.pi), 0.0]
+        conn = _FakeRobotConnection(initial_tcp_pose=initial)
+        conn._control.hold_moves = {"moveJ_IK"}
+        controller = MotionController(conn)
+
+        thread, result = _run_in_thread(lambda: controller.move_to_pick([0.5, 0.3, 0.2]))
+        _wait_for(lambda: conn._control.calls)
+        controller.stop_motion()
+        thread.join(2.0)
+
+        assert not thread.is_alive()
+        assert result["value"] is False
+        assert conn._control.stops == [("stopJ", MotionController.STOP_JOINT_DECELERATION)]
+        assert [c[0] for c in conn._control.calls] == ["moveJ_IK"]
+        assert conn.current_tcp_pose == initial
+        assert controller._gripper_closed is False
+
+    def test_stop_during_descent_halts_with_stopl_before_grip(self):
+        conn = _FakeRobotConnection()
+        conn._control.hold_moves = {"moveL"}
+        controller = MotionController(conn)
+
+        thread, result = _run_in_thread(lambda: controller.move_to_pick([0.5, 0.3, 0.2]))
+        _wait_for(lambda: len(conn._control.calls) == 2)
+        controller.stop_motion()
+        thread.join(2.0)
+
+        assert result["value"] is False
+        assert conn._control.stops == [("stopL", MotionController.STOP_LINEAR_DECELERATION)]
+        assert [c[0] for c in conn._control.calls] == ["moveJ_IK", "moveL"]
+        assert controller._gripper_closed is False
+
+    @pytest.mark.parametrize("make_conn", [_make_mock_connection, _FakeRobotConnection])
+    def test_stop_refuses_new_moves_until_clear_stop(self, make_conn):
+        conn = make_conn()
+        controller = MotionController(conn)
+
+        controller.stop_motion()
+        assert controller.move_to_home() is False
+        assert controller.move_to_pick([0.5, 0.3, 0.2]) is False
+        if isinstance(conn, _FakeRobotConnection):
+            assert conn._control.calls == []
+
+        controller.clear_stop()
+        assert controller.move_to_home() is True
+
+    def test_async_move_that_never_finishes_times_out_and_stops(self):
+        conn = _FakeRobotConnection()
+        conn._control.hold_moves = {"moveJ"}
+        controller = MotionController(conn)
+        controller.ASYNC_MOVE_TIMEOUT_S = 0.05
+
+        assert controller.move_to_home() is False
+        assert conn._control.stops == [("stopJ", MotionController.STOP_JOINT_DECELERATION)]

@@ -7,7 +7,9 @@ Implements robot motion commands for pick and place operations.
 
 import logging
 import math
-from typing import Optional, Sequence
+import threading
+import time
+from typing import Callable, Optional, Sequence
 import numpy as np
 
 from .connection import RobotConnection
@@ -34,6 +36,10 @@ class MotionController:
     LINEAR_XY_TOLERANCE_M = 1e-3        # 1mm max lateral delta for strict vertical moveL
     DEFAULT_ORIENTATION = [2.019, -2.407, 0.0] # orientation confirmed from ursim
     HOME_JOINTS = [-0.0873, -1.7453, -1.5708, -1.396263, 1.5708, 0.0873] # derived from ursim joint
+    STOP_JOINT_DECELERATION = 2.0       # rad/s², stopJ (ur_rtde default)
+    STOP_LINEAR_DECELERATION = 10.0     # m/s², stopL (ur_rtde default)
+    ASYNC_POLL_S = 0.01                 # progress polling interval for async moves
+    ASYNC_MOVE_TIMEOUT_S = 120.0        # backstop if the controller never reports completion
     def __init__(self, connection: RobotConnection):
         """
         Initialize motion controller.
@@ -44,6 +50,73 @@ class MotionController:
         self.connection = connection
         self._gripper_closed = False
         self._mock_tcp_pose: Optional[list[float]] = None
+        self._stop_requested = threading.Event()
+
+    def stop_motion(self) -> None:
+        """
+        Halt the in-flight move (stopJ/stopL) and refuse further moves until
+        clear_stop(). Safe to call from any thread; the halt itself is issued by
+        the thread running the move.
+        """
+        self._stop_requested.set()
+        logger.warning("Motion stop requested")
+
+    def clear_stop(self) -> None:
+        """Allow moves again after stop_motion()."""
+        self._stop_requested.clear()
+
+    def _get_actual_q_safe(self) -> Optional[list[float]]:
+        """
+        Read actual joint positions for diagnostics.
+
+        Returns:
+            Joint angles in radians, or None if they cannot be read.
+        """
+        try:
+            return list(self.connection.get_joint_positions())
+        except Exception as exc:
+            logger.warning("Could not read actual joint positions: %s", exc)
+            return None
+
+    def _refuse_if_stopped(self, command: str) -> bool:
+        if self._stop_requested.is_set():
+            logger.warning("%s not sent: motion stop requested", command)
+            return True
+        return False
+
+    def _run_async_move(
+        self,
+        ctrl,
+        command: str,
+        send: Callable[[], bool],
+        halt: Callable[[], None],
+    ) -> bool:
+        """
+        Send an asynchronous move and wait for it to finish, halting it if
+        stop_motion() is called. Blocking ur_rtde moves cannot be stopped, so
+        every move goes through here.
+        """
+        before = ctrl.getAsyncOperationProgressEx().changeCount()
+        if not send():
+            logger.error("%s rejected by controller", command)
+            return False
+
+        deadline = time.monotonic() + self.ASYNC_MOVE_TIMEOUT_S
+        while True:
+            if self._stop_requested.is_set():
+                halt()
+                logger.warning("%s halted by stop request", command)
+                return False
+            status = ctrl.getAsyncOperationProgressEx()
+            # changeCount moves on start and finish, so a changed count with
+            # nothing running means this move ended (even if too short to observe).
+            if not status.isAsyncOperationRunning() and status.changeCount() != before:
+                return True
+            if time.monotonic() >= deadline:
+                halt()
+                logger.error("%s did not finish within %g s; halted", command, self.ASYNC_MOVE_TIMEOUT_S)
+                return False
+            time.sleep(self.ASYNC_POLL_S)
 
     @staticmethod
     def _validate_vector(
@@ -290,6 +363,9 @@ class MotionController:
                 f"use _move_joint_ik for lateral transit"
             )
 
+        if self._refuse_if_stopped("moveL"):
+            return False
+
         if self.connection.is_mock_mode():
             self._mock_tcp_pose = list(target)
             logger.info("MOCK moveL to %s", target[:3])
@@ -299,7 +375,12 @@ class MotionController:
         if ctrl is None:
             logger.error("moveL not sent: robot control interface unavailable")
             return False
-        return bool(ctrl.moveL(target, vel, acc))
+        return self._run_async_move(
+            ctrl,
+            "moveL",
+            lambda: bool(ctrl.moveL(target, vel, acc, True)),
+            lambda: ctrl.stopL(self.STOP_LINEAR_DECELERATION),
+        )
     
     def _move_joint(
         self,
@@ -321,6 +402,9 @@ class MotionController:
         target = self._validate_vector(joints, 6, "joints")
         vel, acc = self._validate_motion_params(velocity, acceleration)
 
+        if self._refuse_if_stopped("moveJ"):
+            return False
+
         if self.connection.is_mock_mode():
             logger.info("MOCK moveJ to %s", target)
             return True
@@ -329,7 +413,12 @@ class MotionController:
         if ctrl is None:
             logger.error("moveJ not sent: robot control interface unavailable")
             return False
-        return bool(ctrl.moveJ(target, vel, acc))
+        return self._run_async_move(
+            ctrl,
+            "moveJ",
+            lambda: bool(ctrl.moveJ(target, vel, acc, True)),
+            lambda: ctrl.stopJ(self.STOP_JOINT_DECELERATION),
+        )
 
     def _move_joint_ik(
         self,
@@ -354,6 +443,9 @@ class MotionController:
         target = self._validate_vector(pose, 6, "pose")
         vel, acc = self._validate_motion_params(velocity, acceleration)
 
+        if self._refuse_if_stopped("moveJ_IK"):
+            return False
+
         if self.connection.is_mock_mode():
             self._mock_tcp_pose = list(target)
             logger.info("MOCK moveJ_IK to %s", target[:3])
@@ -363,7 +455,12 @@ class MotionController:
         if ctrl is None:
             logger.error("moveJ_IK not sent: robot control interface unavailable")
             return False
-        return bool(ctrl.moveJ_IK(target, vel, acc))
+        return self._run_async_move(
+            ctrl,
+            "moveJ_IK",
+            lambda: bool(ctrl.moveJ_IK(target, vel, acc, True)),
+            lambda: ctrl.stopJ(self.STOP_JOINT_DECELERATION),
+        )
     
     def get_default_orientation(self) -> list[float]:
         """
