@@ -166,3 +166,43 @@ Paste earlier prompts here as B1, B2, … with `(backfilled)` in the heading. Li
 - **Intent:** Implement remaining parts of T7 (prompts.log #20)
 - **Outcome:** Most of T7 was already in place. Added stop-while-IDLE no-op and stop-during-PLACING tests in test_state_machine.py; fixed gripper mock log text in robot/motion.py ("MOCK Gripper") to fix 3 failing tests; local venv 163 passed.
 - **Verified by me:**
+
+## 21 — 2026-12-05
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** Validate and size a bonus exploration ticket: precompute an ordered pick/place motion plan per pallet slot instead of just-in-time transforms, gated by an end-to-end cycle-time baseline (prompts.log #21)
+- **Outcome:** Added Bonus #16 to tickets.md as T16 (URSim cycle-time baseline, M), T17 (pure per-box plan, S), T18 (blended joint-path move, M), T19 (blended pick-to-place transit + re-measure, M), contract entries, coverage row, and 3 open questions; no code changed; tests not run.
+- **Verified by me:**
+
+## 22 — 2026-12-05
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** Implement T8/T9 REST endpoints with model validation, command-initiation logging, actionable 4xx messages and log-only internal errors (prompts.log #22)
+- **Outcome:** Changed api/routes.py (configure/start/stop/reset/status/vision-detect, 409 hints, generic 500s, 422 handler, finite-only models), main.py (state machine on app.state), tests/test_routes.py (+26 tests); Docker 186 passed, 3 pre-existing test_motion gripper log-text failures.
+- **Verified by me:**
+
+## 23 — 2026-12-05
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** Validate configure payload against PalletConfig in the route and early-return "Missing field required for palletizing operation" (prompts.log #23)
+- **Outcome:** Changed api/routes.py (configure takes raw JSON body, PalletConfig.model_validate first, 422 missing-field message, schema kept via openapi_extra) and tests/test_routes.py (+11 tests); Docker 197 passed, same 3 pre-existing test_motion gripper log-text failures.
+- **Verified by me:**
+
+## 24 — 2026-12-05
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** Add logging to robot/connection.py and replace print statements with appropriate log levels (prompts.log #24)
+- **Outcome:** Changed robot/connection.py (module logger; WARNING for missing ur_rtde and connect failures, INFO for connect/disconnect including mock); Docker 200 passed.
+- **Verified by me:**
+
+## 25 — 2026-12-06
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** Debug end-to-end run where first pick approach pose has no IK solution in URSim (prompts.log #25)
+- **Outcome:** Root cause: z_mm=0 detections transform to z≈800–832 mm, out of UR5e reach. Per user choice, edited data/camera_detections.json z_mm so boxes land at z=200 mm (URSim IK confirmed all 8 poses solvable) and added T12 IK pre-check in robot/motion.py + tests in test_motion.py; tickets.md T12 CONFIRM answered; Docker 208 passed.
+- **Verified by me:**

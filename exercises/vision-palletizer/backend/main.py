@@ -6,11 +6,14 @@ FastAPI application for coordinating UR5e robot palletizing operations.
 """
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from contextlib import asynccontextmanager
 
 from app_logging import setup_logging
+from palletizer.state_machine import PalletizerStateMachine
 from robot.connection import RobotConnection
-from api.routes import router as palletizer_router
+from robot.motion import MotionController
+from api.routes import request_validation_handler, router as palletizer_router
 
 setup_logging()
 
@@ -33,6 +36,8 @@ async def lifespan(app: FastAPI):
     else:
         print("⚠ Robot not available yet - will auto-reconnect when robot is powered on")
         print("  → Power on the robot in PolyScope, then call /health to connect")
+
+    app.state.palletizer = PalletizerStateMachine(motion=MotionController(robot_connection))
     
     yield
     
@@ -52,6 +57,7 @@ app = FastAPI(
 
 # Include palletizer routes
 app.include_router(palletizer_router, prefix="/palletizer", tags=["Palletizer"])
+app.add_exception_handler(RequestValidationError, request_validation_handler)
 
 
 @app.get("/health")

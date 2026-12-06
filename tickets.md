@@ -39,6 +39,14 @@ class PlaceTracker:
     def clear(self) -> None
 # PalletProgress: grid config (rows, cols, box_size_mm, pallet_origin_mm, spacing_mm) + filled slot indices
 
+# palletizer/motion_plan.py (T17) — pure; robot frame, meters/radians
+@dataclass(frozen=True)
+class BoxPlan:  # index, pick_pose, pick_approach, place_pose, place_approach (each [x,y,z,rx,ry,rz])
+def build_box_plan(index: int, detection_camera_mm, slot_mm, approach_offset_m: float, orientation) -> BoxPlan
+
+# robot/motion.py (T18)
+def move_joint_path(self, poses: list[list[float]], blend_m: float) -> bool  # IK per pose, one blended moveJ path
+
 # api/routes.py (FastAPI, already stubbed with request/response models)
 POST /palletizer/configure  (PalletConfig)      -> ConfigResponse
 POST /palletizer/start                          -> CommandResponse
@@ -193,6 +201,48 @@ Files: `backend/palletizer/state_machine.py`, `backend/api/routes.py`, `backend/
 Size: M
 → Completes **Bonus #15 (user-added)**.
 
+### T16 — End-to-end cycle-time baseline on URSim (exploration gate)
+Depends on: T5, T6, T7
+Problem: There is no measurement of how long a pallet takes, so there is no way to tell whether precomputing the motion plan (T17–T19) is worth it. Each box today is six separate stop-and-wait moves (approach, descend, retract for pick, then the same for place). The camera transform is one 3×3 multiply per box, and the grid is already computed at `configure()`, so any speedup has to come from removing stops between moves, not from precomputing transforms.
+- Given URSim is running with the robot powered on, a 2×2 grid, and 4 detections from `camera_detections.json`, when a full cycle runs, then the test records total cycle time, per-box pick-to-place time, and per-move durations, and writes them to `backend/logs/cycle_timing.json`.
+- Given the same run, when the timings are reported, then motion time is separated from gap time: the time between one move finishing and the next being sent (state transitions, worker-thread hops, the 10 ms async poll).
+- Given the baseline, when the same run is repeated with `DEFAULT_VELOCITY` and `DEFAULT_JOINT_VELOCITY` raised, then that time is recorded too, as the zero-refactor comparison point.
+- Given URSim is not reachable, when `pytest` runs, then the test is skipped (marker), not failed, so the unit suite stays the definition of done.
+Files: `backend/tests/test_e2e_cycle.py` (new), `backend/pytest.ini` (marker), `backend/robot/motion.py` (per-move timing in existing logs)
+Size: M
+→ Covers **Bonus #16 (user-added)**, part 1 of 4. Go/no-go for T17–T19 is decided from these numbers (see open questions).
+
+### T17 — Precompute each box's motion plan before it moves
+Depends on: T16 (go decision), T12
+Problem: `_pick_step` transforms the detection and `_execute_pick_or_place` builds the approach pose just in time, so a bad detection or unreachable slot is only found mid-pallet, after earlier boxes have moved. Build an ordered, robot-frame plan per box (pick approach, pick, place approach, place) as soon as the detection for that box is known: all at `begin()` when detections come from the file, or on queueing when they arrive one at a time through `/vision/detect`.
+- Given a configured grid and N detections, when `build_box_plan` runs for each, then box `i` pairs detection `i` with slot `i`, and every pose is in the robot frame in meters, with approach Z = target Z + `APPROACH_HEIGHT_OFFSET`. Pure function, unit-tested without URSim.
+- Given any pose in a plan fails workspace validation (T12), when `begin()` is called, then it returns `False` and no motion is sent (error path).
+- Given a valid plan, when PICKING/PLACING run, then they send the plan's poses, and the mock move log is identical to today's (no behavior change yet).
+Files: `backend/palletizer/motion_plan.py` (new), `backend/palletizer/state_machine.py`, `backend/tests/test_motion_plan.py` (new)
+Size: S
+→ Bonus #16 part 2 of 4. On its own this is speed-neutral; the gain is failing fast.
+
+### T18 — Blended joint-path move in MotionController
+Depends on: T17
+Problem: Each move today goes to a full stop. ur_rtde accepts a path of waypoints with a per-point blend radius, and `getInverseKinematics` can solve joint targets ahead of time. The docs do not confirm that a path move can run async and still be halted by `stopJ`; their path example runs as a separate script. Prove that first, because T7's stop behavior depends on it.
+- Given a list of Cartesian poses, when `move_joint_path` is called, then IK is solved for every pose before any motion, and if any has no solution it returns `False` with nothing sent (error path).
+- Given a running path move, when `stop_motion()` is called, then the arm halts, the call returns `False`, and later moves are refused until `clear_stop()`, matching T7.
+- Given the blend radius from the open question, when the path is sent, then descents and lifts are still strictly vertical `moveL` with zero blend; only the transit segment is blended.
+Files: `backend/robot/motion.py`, `backend/tests/test_motion.py`
+Size: M
+→ Bonus #16 part 3 of 4.
+
+### T19 — Use blended transit between pick and place, then re-measure
+Depends on: T18
+Problem: The stops worth removing sit at the PICKING→PLACING boundary (pick retract, then transit to place approach) and at PLACING→PICKING (place retract, then transit to next pick approach). To blend them, the retract has to move into the following step: `move_to_pick` ends after the grip, and `move_to_place` starts with retract → transit → approach as one path. The state graph, triggers, `_run_motion`, stop/timeout/fault handling, transforms and grid are unchanged.
+- Given a box is gripped, when PLACING runs, then retract → transit → place approach is a single `move_joint_path` call, followed by a vertical descent and release.
+- Given the next box's plan exists, when PICKING runs, then place retract → transit → pick approach is a single path. Given no detection has arrived yet, it falls back to the current retract-and-stop.
+- Given stop or fault during the blended transit, when it fires, then behavior matches T7 (halt, IDLE or FAULT, gripper state unchanged).
+- Given T16 is re-run, when results are written, then the new cycle time is reported next to the baseline and the velocity-only comparison.
+Files: `backend/robot/motion.py`, `backend/palletizer/state_machine.py`, `backend/tests/test_motion.py`, `backend/tests/test_state_machine.py`
+Size: M
+→ Completes **Bonus #16 (user-added)**.
+
 ## 4. Coverage check
 
 | README requirement | Ticket(s) |
@@ -212,6 +262,7 @@ Size: M
 | Bonus #13 Unit tests verify transformation math | T10 |
 | Bonus #14 Calculated positions logged/visualized | T13 |
 | Bonus #15 (user-added, not in README) Place tracker file + resume into PLACING | T14, T15 |
+| Bonus #16 (user-added, exploration) Cycle-time baseline + precomputed, blended pick/place plan | T16, T17, T18, T19 |
 
 ## 5. Open questions
 
@@ -240,7 +291,7 @@ Answer: ___ (from: ___)
 CONFIRM (product intent/authority): The README doesn't specify UR5e workspace/safety bounds for Bonus #12. What bounds should "validated against robot workspace" check against — nominal UR5e reach envelope, a configured safety box, or something else?
 Default if unconfirmed: Validate against a spherical reach envelope of 850mm radius from the robot base, plus a minimum Z (e.g. 0mm, above the table).
 Blocks: T12
-Answer: ___ (from: ___)
+Answer: Use the controller's own IK check (`getInverseKinematicsHasSolution`) on the approach and target poses before any motion; skipped in mock mode. (from: user, 2026-12-06)
 ```
 
 ```text
@@ -275,5 +326,26 @@ Answer: ___ (from: ___)
 CONFIRM (product intent/authority): Where does the tracker file live, and what happens if it is present when the operator calls configure() with a different grid or start() for a fresh pallet?
 Default if unconfirmed: JSON at backend/data/pallet_progress.json (overridable by env var); configure()/start() leave it alone, and resume() refuses when the stored grid config differs from the current one.
 Blocks: T14, T15
+Answer: ___ (from: ___)
+```
+
+```text
+CONFIRM (product intent/authority): What measured saving from T16 makes the precompute + blending refactor (T17–T19) worth doing, compared with only raising move velocities?
+Default if unconfirmed: Proceed only if the stopped-at-waypoint time plus gap time is at least 10% of the per-box cycle time and the velocity-only run doesn't already close that gap; otherwise close Bonus #16 with the T16 numbers as the finding.
+Blocks: T17, T18, T19
+Answer: ___ (from: ___)
+```
+
+```text
+CONFIRM (product intent/authority): Does Mandatory #7 (approach heights >= 50mm) allow the blended transit to begin turning sideways before the arm reaches the full 100mm approach point, as long as the tool never moves sideways below 50mm above the pick/place Z?
+Default if unconfirmed: Blend radius <= APPROACH_HEIGHT_OFFSET - MIN_APPROACH_HEIGHT_OFFSET (100mm - 50mm = 50mm), so sideways motion never starts below 50mm clearance.
+Blocks: T18, T19
+Answer: ___ (from: ___)
+```
+
+```text
+CONFIRM (product intent/authority): Is URSim timing good enough to make the go/no-go call, given it simulates no payload or real gripper actuation time?
+Default if unconfirmed: Yes, for a relative before/after comparison only; absolute cycle times are not quoted as real-robot numbers.
+Blocks: T16
 Answer: ___ (from: ___)
 ```

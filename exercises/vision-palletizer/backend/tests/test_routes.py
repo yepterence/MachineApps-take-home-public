@@ -1,17 +1,426 @@
 """Tests for API routes. Run with: pytest tests/test_routes.py -v"""
 
 import asyncio
+import json
+import logging
+import threading
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError
 
 from api.routes import (
+    PalletConfig,
+    StatusResponse,
     VisionDetection,
+    configure_palletizer,
     get_calculated_positions as debug_positions_route,
+    get_state_machine,
+    get_status,
+    request_validation_handler,
+    reset_palletizer,
+    simulate_vision_detection,
+    start_palletizer,
+    stop_palletizer,
     test_transform as debug_transform_route,
 )
 from palletizer.grid import calculate_place_positions
+from palletizer.state_machine import PalletizerState, PalletizerStateMachine
+from tests.test_state_machine import FakeMotion, _camera_detections, _in_state, _wait_until
 from transforms.coordinate import CAMERA_POSITION_MM, camera_to_robot
+
+ROUTES_LOGGER = "api.routes"
+
+CONFIG = {
+    "rows": 2,
+    "cols": 2,
+    "box_width_mm": 100.0,
+    "box_depth_mm": 100.0,
+    "box_height_mm": 50.0,
+    "pallet_origin_x_mm": 400.0,
+    "pallet_origin_y_mm": -200.0,
+    "pallet_origin_z_mm": 100.0,
+}
+
+
+def _machine(motion=None, *, configured=False) -> PalletizerStateMachine:
+    machine = PalletizerStateMachine(motion=motion or FakeMotion())
+    machine.HOMING_TIMEOUT_S = 2.0
+    machine.PICK_TIMEOUT_S = 2.0
+    machine.PLACE_TIMEOUT_S = 2.0
+    machine.DETECTION_WAIT_S = 2.0
+    machine.DETECTION_POLL_S = 0.005
+    if configured:
+        asyncio.run(configure_palletizer(machine, CONFIG))
+    return machine
+
+
+def _faulted(motion=None) -> PalletizerStateMachine:
+    machine = _machine(motion, configured=True)
+    machine.fault("Homing failed: RuntimeError: controller socket closed")
+    return machine
+
+
+def _call_rejected(coro) -> HTTPException:
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(coro)
+    return exc_info.value
+
+
+def _detection(index: int = 0) -> VisionDetection:
+    x, y, z = _camera_detections(index + 1)[index]
+    return VisionDetection(x_mm=x, y_mm=y, z_mm=z)
+
+
+class TestStateMachineDependency:
+    def test_returns_machine_from_app_state(self):
+        machine = _machine()
+        request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace(palletizer=machine))})
+        assert get_state_machine(request) is machine
+
+    def test_missing_machine_returns_503(self):
+        request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace())})
+        with pytest.raises(HTTPException) as exc_info:
+            get_state_machine(request)
+        assert exc_info.value.status_code == 503
+
+
+class TestConfigureRoute:
+    def test_configure_in_idle_computes_place_positions(self):
+        machine = _machine()
+        response = asyncio.run(configure_palletizer(machine, CONFIG))
+
+        assert response.success is True
+        assert response.grid_size == "2x2"
+        assert machine.context.total_boxes == 4
+        assert machine.context.place_positions == calculate_place_positions(
+            2, 2, (100.0, 100.0, 50.0), (400.0, -200.0, 100.0), spacing_mm=10.0
+        )
+
+    def test_configure_logs_initiation(self, caplog):
+        caplog.set_level(logging.INFO, logger=ROUTES_LOGGER)
+        asyncio.run(configure_palletizer(_machine(), CONFIG))
+        assert any("API configure requested in state IDLE" in r.getMessage() for r in caplog.records)
+
+    def test_configure_while_running_returns_409_with_stop_hint(self):
+        release = threading.Event()
+        machine = _machine(FakeMotion(home=release), configured=True)
+
+        async def scenario():
+            machine.begin()
+            try:
+                with pytest.raises(HTTPException) as exc_info:
+                    await configure_palletizer(machine, CONFIG)
+                return exc_info.value
+            finally:
+                machine.stop()
+                release.set()
+
+        exc = asyncio.run(scenario())
+        assert exc.status_code == 409
+        assert exc.detail.startswith("Configure rejected: palletizer is running (HOMING)")
+        assert "POST /palletizer/stop" in exc.detail
+
+    def test_configure_in_fault_returns_409_with_reset_hint(self):
+        exc = _call_rejected(configure_palletizer(_faulted(), CONFIG))
+        assert exc.status_code == 409
+        assert exc.detail.startswith("Configure rejected: palletizer is in FAULT")
+        assert "POST /palletizer/reset" in exc.detail
+
+    def test_non_finite_origin_is_rejected_by_model(self):
+        with pytest.raises(ValidationError):
+            PalletConfig(**{**CONFIG, "pallet_origin_x_mm": float("inf")})
+
+    @pytest.mark.parametrize("field", list(CONFIG))
+    def test_missing_field_returns_422_before_touching_machine(self, field):
+        machine = _machine()
+        payload = {k: v for k, v in CONFIG.items() if k != field}
+
+        exc = _call_rejected(configure_palletizer(machine, payload))
+
+        assert exc.status_code == 422
+        assert exc.detail == "Missing field required for palletizing operation"
+        assert machine.context.place_positions == []
+
+    def test_missing_body_returns_missing_field_error(self):
+        exc = _call_rejected(configure_palletizer(_machine(), None))
+        assert exc.status_code == 422
+        assert exc.detail == "Missing field required for palletizing operation"
+
+    def test_missing_field_is_checked_before_state(self):
+        exc = _call_rejected(configure_palletizer(_faulted(), {"rows": 2}))
+        assert exc.status_code == 422
+        assert exc.detail == "Missing field required for palletizing operation"
+
+    def test_invalid_value_raises_request_validation_error(self):
+        machine = _machine()
+        with pytest.raises(RequestValidationError) as exc_info:
+            asyncio.run(configure_palletizer(machine, {**CONFIG, "rows": 0}))
+
+        assert [e["loc"] for e in exc_info.value.errors()] == [("rows",)]
+        assert machine.context.place_positions == []
+
+
+class TestStartRoute:
+    def test_start_when_unconfigured_returns_409_with_configure_hint(self):
+        machine = _machine()
+        exc = _call_rejected(start_palletizer(machine))
+
+        assert exc.status_code == 409
+        assert exc.detail.startswith("Start rejected: palletizer is not configured")
+        assert "POST /palletizer/configure" in exc.detail
+        assert machine.current_state == PalletizerState.IDLE
+
+    def test_start_when_configured_runs_full_cycle(self):
+        motion = FakeMotion()
+        machine = _machine(motion, configured=True)
+        for i in range(4):
+            asyncio.run(simulate_vision_detection(_detection(i), machine))
+
+        async def scenario():
+            response = await start_palletizer(machine)
+            assert machine.current_state == PalletizerState.HOMING
+            await _wait_until(lambda: machine.context.current_box_index == 4)
+            await _wait_until(_in_state(machine, PalletizerState.IDLE))
+            return response
+
+        response = asyncio.run(scenario())
+        assert response.success is True
+        assert "4 detections queued" in response.message
+        assert len(motion.calls_named("place")) == 4
+
+    def test_start_without_detections_hints_detect_endpoint(self):
+        release = threading.Event()
+        machine = _machine(FakeMotion(home=release), configured=True)
+
+        async def scenario():
+            try:
+                return await start_palletizer(machine)
+            finally:
+                machine.stop()
+                release.set()
+
+        response = asyncio.run(scenario())
+        assert "0 detections queued" in response.message
+        assert "POST /palletizer/vision/detect" in response.message
+
+    def test_start_in_fault_returns_409_with_reset_hint(self):
+        exc = _call_rejected(start_palletizer(_faulted()))
+        assert exc.status_code == 409
+        assert exc.detail.startswith("Start rejected: palletizer is in FAULT")
+        assert "POST /palletizer/reset" in exc.detail
+
+    def test_start_while_running_returns_409_with_stop_hint(self):
+        release = threading.Event()
+        machine = _machine(FakeMotion(home=release), configured=True)
+
+        async def scenario():
+            await start_palletizer(machine)
+            try:
+                with pytest.raises(HTTPException) as exc_info:
+                    await start_palletizer(machine)
+                return exc_info.value
+            finally:
+                machine.stop()
+                release.set()
+
+        exc = asyncio.run(scenario())
+        assert exc.status_code == 409
+        assert "POST /palletizer/stop" in exc.detail
+
+    def test_internal_failure_returns_generic_500_and_logs_cause(self, caplog):
+        caplog.set_level(logging.INFO, logger=ROUTES_LOGGER)
+        machine = _machine(configured=True)
+
+        def broken_begin():
+            raise RuntimeError("transition table corrupted")
+
+        machine.begin = broken_begin
+        exc = _call_rejected(start_palletizer(machine))
+
+        assert exc.status_code == 500
+        assert exc.detail == "Start failed due to an internal error. Check the backend logs."
+        assert "transition table corrupted" not in exc.detail
+        assert any(
+            r.exc_info and "transition table corrupted" in str(r.exc_info[1]) for r in caplog.records
+        )
+
+
+class TestStopRoute:
+    def test_stop_while_idle_is_noop(self):
+        response = asyncio.run(stop_palletizer(_machine()))
+        assert response.success is True
+        assert "already idle" in response.message
+
+    def test_stop_mid_cycle_halts_and_returns_idle(self):
+        release = threading.Event()
+        motion = FakeMotion(home=release)
+        machine = _machine(motion, configured=True)
+
+        async def scenario():
+            machine.begin()
+            try:
+                return await stop_palletizer(machine)
+            finally:
+                release.set()
+
+        response = asyncio.run(scenario())
+        assert response.success is True
+        assert machine.current_state == PalletizerState.IDLE
+        assert motion.stop_calls >= 1
+        assert "POST /palletizer/reset" in response.message
+        assert "POST /palletizer/start" in response.message
+
+    def test_stop_in_fault_returns_409_with_reset_hint(self):
+        exc = _call_rejected(stop_palletizer(_faulted()))
+        assert exc.status_code == 409
+        assert exc.detail.startswith("Stop rejected: palletizer is in FAULT")
+        assert "POST /palletizer/reset" in exc.detail
+
+
+class TestResetRoute:
+    def test_reset_from_fault_clears_error_and_homes_to_idle(self):
+        motion = FakeMotion()
+        machine = _faulted(motion)
+
+        async def scenario():
+            response = await reset_palletizer(machine)
+            await _wait_until(_in_state(machine, PalletizerState.IDLE))
+            return response
+
+        response = asyncio.run(scenario())
+        assert response.success is True
+        assert response.message.startswith("Fault cleared; homing.")
+        assert machine.context.error_message == ""
+        assert len(motion.calls_named("home")) == 1
+
+    def test_reset_while_running_returns_409_with_stop_hint(self):
+        release = threading.Event()
+        machine = _machine(FakeMotion(home=release), configured=True)
+
+        async def scenario():
+            machine.begin()
+            try:
+                with pytest.raises(HTTPException) as exc_info:
+                    await reset_palletizer(machine)
+                return exc_info.value
+            finally:
+                machine.stop()
+                release.set()
+
+        exc = asyncio.run(scenario())
+        assert exc.status_code == 409
+        assert exc.detail.startswith("Reset rejected: palletizer is running (HOMING)")
+        assert "POST /palletizer/stop" in exc.detail
+
+
+class TestStatusRoute:
+    def test_status_matches_progress(self):
+        machine = _machine(configured=True)
+        response = asyncio.run(get_status(machine))
+
+        assert isinstance(response, StatusResponse)
+        assert response.model_dump() == machine.progress
+        assert response.state == "IDLE"
+        assert response.total_boxes == 4
+
+    def test_status_reports_fault_error(self):
+        response = asyncio.run(get_status(_faulted()))
+        assert response.state == "FAULT"
+        assert response.error is not None
+
+
+class TestVisionDetectRoute:
+    def test_detection_is_queued_in_camera_frame_and_reports_robot_frame(self, caplog):
+        caplog.set_level(logging.INFO, logger=ROUTES_LOGGER)
+        machine = _machine()
+        detection = VisionDetection(x_mm=50.0, y_mm=-30.0, z_mm=10.0, yaw_deg=15.0)
+
+        response = asyncio.run(simulate_vision_detection(detection, machine))
+
+        robot = camera_to_robot(np.array([50.0, -30.0, 10.0]))
+        assert response.success is True
+        assert list(machine.context.pending_detections_mm) == [(50.0, -30.0, 10.0)]
+        assert "1 pending" in response.message
+        assert f"({robot[0]:.1f}, {robot[1]:.1f}, {robot[2]:.1f})" in response.message
+        assert any("API vision detect requested" in r.getMessage() for r in caplog.records)
+
+    def test_queued_detection_is_picked_at_transformed_position(self):
+        motion = FakeMotion()
+        machine = _machine(motion)
+        asyncio.run(
+            configure_palletizer(machine, {**CONFIG, "rows": 1, "cols": 1})
+        )
+        detection = _detection()
+        asyncio.run(simulate_vision_detection(detection, machine))
+
+        async def scenario():
+            await start_palletizer(machine)
+            await _wait_until(lambda: motion.calls_named("place"))
+            await _wait_until(_in_state(machine, PalletizerState.IDLE))
+
+        asyncio.run(scenario())
+        expected_m = camera_to_robot(np.array([detection.x_mm, detection.y_mm, detection.z_mm])) / 1000.0
+        np.testing.assert_allclose(motion.calls_named("pick")[0][0], expected_m, atol=1e-12)
+
+    def test_detection_in_fault_returns_409_and_is_not_queued(self):
+        machine = _faulted()
+        exc = _call_rejected(simulate_vision_detection(_detection(), machine))
+
+        assert exc.status_code == 409
+        assert exc.detail.startswith("Vision detect rejected: palletizer is in FAULT")
+        assert "POST /palletizer/reset" in exc.detail
+        assert len(machine.context.pending_detections_mm) == 0
+
+    def test_non_finite_detection_is_rejected_by_model(self):
+        with pytest.raises(ValidationError):
+            VisionDetection(x_mm=float("nan"), y_mm=0.0, z_mm=0.0)
+
+    def test_transform_failure_returns_400_without_internal_detail(self, monkeypatch):
+        def broken_transform(_point):
+            raise ValueError("point must have shape (3,)")
+
+        monkeypatch.setattr("api.routes.camera_to_robot", broken_transform)
+        machine = _machine()
+        exc = _call_rejected(simulate_vision_detection(_detection(), machine))
+
+        assert exc.status_code == 400
+        assert exc.detail.startswith("Vision detect rejected: detection could not be transformed")
+        assert "shape" not in exc.detail
+        assert len(machine.context.pending_detections_mm) == 0
+
+
+class TestRequestValidationHandler:
+    def test_422_names_action_and_fields_without_echoing_input(self):
+        request = Request({
+            "type": "http",
+            "method": "POST",
+            "path": "/palletizer/configure",
+            "headers": [],
+            "query_string": b"",
+        })
+        exc = RequestValidationError([
+            {
+                "type": "greater_than_equal",
+                "loc": ("body", "rows"),
+                "msg": "Input should be greater than or equal to 1",
+                "input": -999,
+                "ctx": {"ge": 1},
+            }
+        ])
+
+        response = asyncio.run(request_validation_handler(request, exc))
+        body = json.loads(response.body)
+
+        assert response.status_code == 422
+        assert body["detail"].startswith("POST /palletizer/configure rejected")
+        assert body["errors"] == [
+            {"field": "rows", "message": "Input should be greater than or equal to 1"}
+        ]
+        assert "-999" not in response.body.decode()
 
 
 class TestDebugTransformRoute:

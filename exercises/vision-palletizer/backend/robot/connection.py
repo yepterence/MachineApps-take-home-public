@@ -10,9 +10,12 @@ Features:
 - Lazy connection: Connects on first use, not on initialization
 """
 
+import logging
 import os
 import time
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 try:
     import rtde_control
@@ -20,7 +23,7 @@ try:
     RTDE_AVAILABLE = True
 except ImportError:
     RTDE_AVAILABLE = False
-    print("Warning: ur_rtde not available. Running in mock mode.")
+    logger.warning("ur_rtde not available; running in mock mode")
 
 
 class RobotConnection:
@@ -67,7 +70,7 @@ class RobotConnection:
             True if connection successful, False otherwise.
         """
         if self._mock_mode:
-            print(f"[MOCK] Would connect to robot at {self.host}")
+            logger.info("[MOCK] Connected to robot at %s", self.host)
             self._connected = True
             return True
         
@@ -81,14 +84,14 @@ class RobotConnection:
         self._cleanup_connections()
         
         try:
-            print(f"Connecting to robot at {self.host}...")
+            logger.info("Connecting to robot at %s", self.host)
             self._rtde_c = rtde_control.RTDEControlInterface(self.host)
             self._rtde_r = rtde_receive.RTDEReceiveInterface(self.host)
             self._connected = True
-            print(f"✓ Connected to robot at {self.host}")
+            logger.info("Connected to robot at %s", self.host)
             return True
         except Exception as e:
-            print(f"⚠ Failed to connect to robot: {e}")
+            logger.warning("Failed to connect to robot at %s: %s", self.host, e)
             self._connected = False
             self._rtde_c = None
             self._rtde_r = None
@@ -114,12 +117,12 @@ class RobotConnection:
     def disconnect(self) -> None:
         """Disconnect from the robot."""
         if self._mock_mode:
-            print("[MOCK] Disconnected from robot")
+            logger.info("[MOCK] Disconnected from robot")
             self._connected = False
             return
         
         self._cleanup_connections()
-        print("Disconnected from robot")
+        logger.info("Disconnected from robot")
     
     def ensure_connected(self) -> bool:
         """

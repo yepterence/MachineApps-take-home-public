@@ -4,7 +4,7 @@ import logging
 import math
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 import pytest
@@ -47,6 +47,8 @@ class _FakeRTDEControl:
         self.async_flags: list[bool] = []
         self.hold_moves: set[str] = set()
         self.stops: list[tuple[str, float]] = []
+        self.ik_checks: list[list[float]] = []
+        self.ik_solvable: Callable[[list[float]], bool] = lambda pose: True
         self._running = False
         self._change_count = 0
 
@@ -120,6 +122,10 @@ class _FakeRTDEControl:
 
     def getAsyncOperationProgressEx(self) -> _FakeAsyncStatus:
         return _FakeAsyncStatus(self._running, self._change_count)
+
+    def getInverseKinematicsHasSolution(self, pose: list[float]) -> bool:
+        self.ik_checks.append(list(pose))
+        return self.ik_solvable(list(pose))
 
 
 class _FakeRobotConnection:
@@ -554,6 +560,56 @@ class TestSafetyGuardrailsAndErrorPaths:
         assert controller.move_to_pick([0.5, 0.3, 0.2]) is False
         assert [c[0] for c in conn._control.calls] == ["moveJ_IK", "moveL", "moveL"]
         assert controller._gripper_closed is True
+
+
+class TestWorkspaceValidation:
+    APPROACH = [0.5, 0.3, 0.3, 0.0, float(np.pi), 0.0]
+    TARGET = [0.5, 0.3, 0.2, 0.0, float(np.pi), 0.0]
+
+    @pytest.mark.parametrize("move", ["move_to_pick", "move_to_place"])
+    def test_reachable_target_checks_approach_and_target_then_moves(self, move):
+        conn = _FakeRobotConnection()
+        controller = MotionController(conn)
+
+        assert getattr(controller, move)([0.5, 0.3, 0.2]) is True
+
+        assert conn._control.ik_checks == [pytest.approx(self.APPROACH), pytest.approx(self.TARGET)]
+        assert [c[0] for c in conn._control.calls] == ["moveJ_IK", "moveL", "moveL"]
+
+    @pytest.mark.parametrize("move", ["move_to_pick", "move_to_place"])
+    @pytest.mark.parametrize("unreachable_z", [0.3, 0.2], ids=["approach", "target"])
+    def test_unreachable_pose_returns_false_without_any_motion(self, move, unreachable_z, caplog):
+        conn = _FakeRobotConnection()
+        conn._control.ik_solvable = lambda pose: not math.isclose(pose[2], unreachable_z)
+        controller = MotionController(conn)
+        initial = list(conn.current_tcp_pose)
+
+        assert getattr(controller, move)([0.5, 0.3, 0.2]) is False
+
+        assert conn._control.calls == []
+        assert conn.current_tcp_pose == initial
+        assert controller._gripper_closed is False
+        assert any(
+            r.levelno == logging.ERROR and "no inverse kinematics solution" in r.getMessage()
+            for r in caplog.records
+        )
+
+    def test_unreachable_pick_leaves_closed_gripper_untouched(self):
+        conn = _FakeRobotConnection()
+        conn._control.ik_solvable = lambda pose: False
+        controller = MotionController(conn)
+        controller.close_gripper()
+
+        assert controller.move_to_pick([0.5, 0.3, 0.2]) is False
+
+        assert controller._gripper_closed is True
+        assert conn._control.calls == []
+
+    def test_mock_mode_skips_ik_check(self, caplog):
+        controller = MotionController(_make_mock_connection())
+
+        assert controller.move_to_pick([0.5, 0.3, 0.2]) is True
+        assert len(_mock_lines(caplog)) == 4
 
 
 def _run_in_thread(fn) -> tuple[threading.Thread, dict]:

@@ -12,6 +12,7 @@
 ### Learnings
 Working through how eye-to-hand camera transforms and kinematics fit together for a pick-and-place task: separating the robot base frame from arm/home poses and flange-to-TCP offsets, building 3x3 rotation matrices using intrinsic Z -> Y -> X angles, pairing them with a physical camera-to-base translation vector in a 4x4 homogeneous transform, and validating the math with unit tests and a 50 mm approach offset before moving in URSim.
 Used URSim to define the correct joint angles and orientation for setting up an appropriate home position.
+Enabled remote control on URSim to visualize movements.
 
 ### Codebase survey (`backend/`)
 - The backend is already split into modules: transforms, palletizer (grid and state machine), robot (connection and motion) and the API.

@@ -5,15 +5,30 @@ Palletizer API Routes
 FastAPI routes for palletizer control.
 """
 
-from fastapi import APIRouter, HTTPException, Query
+import logging
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from typing import Annotated, Optional
 
 from palletizer.grid import calculate_place_positions
+from palletizer.state_machine import PalletizerState, PalletizerStateMachine
 from transforms.coordinate import camera_to_robot, robot_to_camera
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter()
+
+RUNNING_STATES = (PalletizerState.HOMING, PalletizerState.PICKING, PalletizerState.PLACING)
+
+STOP_HINT = "Stop the running cycle with POST /palletizer/stop, then retry."
+RESET_HINT = "Clear the fault with POST /palletizer/reset, then retry."
+CONFIGURE_HINT = "Configure the pallet with POST /palletizer/configure, then retry."
+DETECT_HINT = "Send box detections with POST /palletizer/vision/detect."
+MISSING_FIELD_MESSAGE = "Missing field required for palletizing operation"
 
 
 # ============================================================================
@@ -33,6 +48,7 @@ class PalletConfig(BaseModel):
     pallet_origin_z_mm: float = Field(..., description="Pallet origin Z in mm")
     
     class Config:
+        allow_inf_nan = False
         json_schema_extra = {
             "example": {
                 "rows": 2,
@@ -56,6 +72,7 @@ class VisionDetection(BaseModel):
     yaw_deg: Optional[float] = Field(0.0, description="Box rotation about Z (degrees)")
     
     class Config:
+        allow_inf_nan = False
         json_schema_extra = {
             "example": {
                 "x_mm": 50.0,
@@ -91,62 +108,238 @@ class CommandResponse(BaseModel):
 
 
 # ============================================================================
+# Dependencies and error helpers
+# ============================================================================
+
+def get_state_machine(request: Request) -> PalletizerStateMachine:
+    """Return the app-wide state machine created at startup."""
+    machine = getattr(request.app.state, "palletizer", None)
+    if machine is None:
+        logger.error("Palletizer state machine is not initialised")
+        raise HTTPException(
+            status_code=503,
+            detail="Palletizer is not ready: the backend is still starting. Retry shortly.",
+        )
+    return machine
+
+
+Palletizer = Annotated[PalletizerStateMachine, Depends(get_state_machine)]
+
+
+def _rejected(action: str, status_code: int, reason: str, hint: str) -> HTTPException:
+    logger.warning("%s rejected (%d): %s", action, status_code, reason)
+    return HTTPException(status_code=status_code, detail=f"{action} rejected: {reason}. {hint}")
+
+
+def _state_conflict(action: str, state: PalletizerState) -> HTTPException:
+    if state == PalletizerState.FAULT:
+        return _rejected(action, 409, "palletizer is in FAULT", RESET_HINT)
+    return _rejected(action, 409, f"palletizer is running ({state.name})", STOP_HINT)
+
+
+def _internal_error(action: str) -> HTTPException:
+    """Client-facing 500; the cause must already be logged."""
+    return HTTPException(
+        status_code=500,
+        detail=f"{action} failed due to an internal error. Check the backend logs.",
+    )
+
+
+def _fmt_mm(point) -> str:
+    return "(" + ", ".join(f"{float(v):.1f}" for v in point) + ")"
+
+
+async def request_validation_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """422 naming the rejected action and fields, without echoing the submitted input."""
+    action = f"{request.method} {request.url.path}"
+    errors = []
+    for error in exc.errors():
+        loc = [str(part) for part in error.get("loc", ())]
+        if loc and loc[0] in ("body", "query", "path", "header"):
+            loc = loc[1:] or loc
+        errors.append({"field": ".".join(loc) or "request", "message": error.get("msg", "invalid value")})
+    logger.warning("%s rejected (422): %s", action, errors)
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": f"{action} rejected: request payload failed validation. Fix the listed fields and retry.",
+            "errors": errors,
+        },
+    )
+
+
+# ============================================================================
 # API Endpoints
 # ============================================================================
 
-@router.post("/configure", response_model=ConfigResponse)
-async def configure_palletizer(config: PalletConfig):
+@router.post(
+    "/configure",
+    response_model=ConfigResponse,
+    openapi_extra={
+        "requestBody": {
+            "content": {"application/json": {"schema": PalletConfig.model_json_schema()}},
+            "required": True,
+        },
+    },
+)
+async def configure_palletizer(
+    machine: Palletizer,
+    payload: Annotated[Optional[dict], Body()] = None,
+):
     """
     Configure the palletizing operation.
     
     Sets up the grid dimensions, box size, and pallet origin.
     Can only be called when the palletizer is in IDLE state.
     """
-    raise HTTPException(status_code=501, detail="Not implemented")
+    action = "Configure"
+    try:
+        config = PalletConfig.model_validate(payload or {})
+    except ValidationError as exc:
+        missing = [".".join(map(str, e["loc"])) for e in exc.errors() if e["type"] == "missing"]
+        if missing:
+            logger.warning("%s rejected (422): missing fields %s", action, missing)
+            raise HTTPException(status_code=422, detail=MISSING_FIELD_MESSAGE)
+
+    box_size_mm = (config.box_width_mm, config.box_depth_mm, config.box_height_mm)
+    origin_mm = (config.pallet_origin_x_mm, config.pallet_origin_y_mm, config.pallet_origin_z_mm)
+    state = machine.current_state
+    logger.info(
+        "API configure requested in state %s: %dx%d grid, box %s mm, origin %s mm",
+        state.name, config.rows, config.cols, _fmt_mm(box_size_mm), _fmt_mm(origin_mm),
+    )
+    if state != PalletizerState.IDLE:
+        raise _state_conflict(action, state)
+
+    try:
+        configured = machine.configure(
+            rows=config.rows,
+            cols=config.cols,
+            box_size_mm=box_size_mm,
+            pallet_origin_mm=origin_mm,
+        )
+    except Exception:
+        logger.exception("%s failed", action)
+        raise _internal_error(action)
+    if not configured:
+        raise _rejected(
+            action, 400, "grid parameters are invalid",
+            "Check rows, cols, box dimensions and pallet origin, then retry.",
+        )
+
+    grid_size = f"{config.rows}x{config.cols}"
+    return ConfigResponse(
+        success=True,
+        message=f"Configured {grid_size} grid with {len(machine.context.place_positions)} place slots.",
+        grid_size=grid_size,
+    )
 
 
 @router.post("/start", response_model=CommandResponse)
-async def start_palletizer():
+async def start_palletizer(machine: Palletizer):
     """
     Start the palletizing sequence.
     
     Begins the pick-and-place cycle. The palletizer must be configured first.
     """
-    raise HTTPException(status_code=501, detail="Not implemented")
+    action = "Start"
+    state = machine.current_state
+    logger.info("API start requested in state %s", state.name)
+    if state != PalletizerState.IDLE:
+        raise _state_conflict(action, state)
+    # begin() itself allows an empty grid (it faults later in PLACING); refuse up front instead.
+    if not machine.context.place_positions:
+        raise _rejected(action, 409, "palletizer is not configured", CONFIGURE_HINT)
+
+    try:
+        started = machine.begin()
+    except Exception:
+        logger.exception("%s failed", action)
+        raise _internal_error(action)
+    if not started:
+        logger.error("%s failed: begin() returned False in state %s", action, machine.current_state.name)
+        raise _internal_error(action)
+
+    boxes = len(machine.context.place_positions)
+    queued = len(machine.context.pending_detections_mm)
+    message = f"Palletizing started: homing, then {boxes} boxes ({queued} detections queued)."
+    if queued < boxes:
+        message += f" {DETECT_HINT}"
+    return CommandResponse(success=True, message=message)
 
 
 @router.post("/stop", response_model=CommandResponse)
-async def stop_palletizer():
+async def stop_palletizer(machine: Palletizer):
     """
     Stop the palletizing sequence.
     
     Gracefully stops the operation and returns to IDLE state.
     """
-    raise HTTPException(status_code=501, detail="Not implemented")
+    action = "Stop"
+    state = machine.current_state
+    logger.info("API stop requested in state %s", state.name)
+    if state == PalletizerState.IDLE:
+        return CommandResponse(success=True, message="Palletizer is already idle; nothing to stop.")
+    if state == PalletizerState.FAULT:
+        raise _rejected(action, 409, "palletizer is in FAULT and motion is already halted", RESET_HINT)
+
+    try:
+        stopped = machine.stop()
+    except Exception:
+        logger.exception("%s failed", action)
+        raise _internal_error(action)
+    if not stopped:
+        logger.error("%s failed in state %s", action, machine.current_state.name)
+        raise _internal_error(action)
+
+    return CommandResponse(
+        success=True,
+        message=(
+            "Stopped: motion halted."
+        ),
+    )
 
 
 @router.post("/reset", response_model=CommandResponse)
-async def reset_palletizer():
+async def reset_palletizer(machine: Palletizer):
     """
     Reset from FAULT state.
     
     Clears the fault and returns to IDLE state.
     """
-    raise HTTPException(status_code=501, detail="Not implemented")
+    action = "Reset"
+    state = machine.current_state
+    logger.info("API reset requested in state %s", state.name)
+    if state in RUNNING_STATES:
+        raise _rejected(action, 409, f"palletizer is running ({state.name})", STOP_HINT)
+
+    try:
+        homing = machine.reset()
+    except Exception:
+        logger.exception("%s failed", action)
+        raise _internal_error(action)
+    if not homing:
+        logger.error("%s failed: home move not started (state %s)", action, machine.current_state.name)
+        raise _internal_error(action)
+
+    return CommandResponse(
+        success=True,
+        message="Fault cleared; homing." if state == PalletizerState.FAULT else "Homing.",
+    )
 
 
 @router.get("/status", response_model=StatusResponse)
-async def get_status():
+async def get_status(machine: Palletizer):
     """
     Get current palletizer status.
     
     Returns the current state, progress, and any error messages.
     """
-    raise HTTPException(status_code=501, detail="Not implemented")
+    return StatusResponse(**machine.progress)
 
 
 @router.post("/vision/detect", response_model=CommandResponse)
-async def simulate_vision_detection(detection: VisionDetection):
+async def simulate_vision_detection(detection: VisionDetection, machine: Palletizer):
     """
     Simulate a vision detection event.
     
@@ -156,7 +349,40 @@ async def simulate_vision_detection(detection: VisionDetection):
     The coordinates are in the camera frame and must be transformed
     to the robot frame before use.
     """
-    raise HTTPException(status_code=501, detail="Not implemented")
+    action = "Vision detect"
+    camera_mm = (detection.x_mm, detection.y_mm, detection.z_mm)
+    state = machine.current_state
+    logger.info("API vision detect requested in state %s: camera %s mm", state.name, _fmt_mm(camera_mm))
+    # Queued detections survive reset, so a stale one would be picked on the next cycle.
+    if state == PalletizerState.FAULT:
+        raise _rejected(action, 409, "palletizer is in FAULT", RESET_HINT)
+
+    try:
+        robot_mm = camera_to_robot(np.array(camera_mm, dtype=float))
+    except ValueError as exc:
+        logger.warning("%s transform failed for camera %s mm: %s", action, _fmt_mm(camera_mm), exc)
+        raise _rejected(
+            action, 400, "detection could not be transformed to the robot frame",
+            "Send finite x_mm, y_mm and z_mm values in the camera frame.",
+        )
+    except Exception:
+        logger.exception("%s failed", action)
+        raise _internal_error(action)
+
+    # PICKING re-runs camera_to_robot when it consumes this entry and records pick_position.
+    machine.context.pending_detections_mm.append(camera_mm)
+    queued = len(machine.context.pending_detections_mm)
+    logger.info(
+        "Detection queued (%d pending): camera %s mm -> robot %s mm",
+        queued, _fmt_mm(camera_mm), _fmt_mm(robot_mm),
+    )
+    return CommandResponse(
+        success=True,
+        message=(
+            f"Detection queued ({queued} pending): camera {_fmt_mm(camera_mm)} mm "
+            f"-> robot {_fmt_mm(robot_mm)} mm."
+        ),
+    )
 
 
 # ============================================================================
@@ -189,7 +415,11 @@ async def get_calculated_positions(
             spacing_mm=spacing_mm,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.warning("Debug positions calculation failed: %s", exc)
+        raise _rejected(
+            "Debug positions", 400, "grid parameters are invalid",
+            "Check rows, cols, box dimensions, origin and spacing, then retry.",
+        ) from exc
 
     return {
         "rows": rows,
@@ -228,15 +458,20 @@ async def test_transform(detection: VisionDetection):
     Transforms the input coordinates from camera frame to robot base frame
     and round-trips back to camera frame to verify transformation math.
     """
+    action = "Debug transform"
+    finite_hint = "Send finite x_mm, y_mm and z_mm values in the camera frame."
     camera_point = np.array([detection.x_mm, detection.y_mm, detection.z_mm], dtype=float)
     if not np.all(np.isfinite(camera_point)):
-        raise HTTPException(status_code=400, detail="Detection coordinates must be finite numbers")
+        raise _rejected(action, 400, "detection coordinates must be finite numbers", finite_hint)
 
     try:
         robot_point = camera_to_robot(camera_point)
         round_trip_camera = robot_to_camera(robot_point)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.warning("%s failed for camera %s mm: %s", action, _fmt_mm(camera_point), exc)
+        raise _rejected(
+            action, 400, "detection could not be transformed to the robot frame", finite_hint
+        ) from exc
 
     return {
         "camera_frame_mm": {

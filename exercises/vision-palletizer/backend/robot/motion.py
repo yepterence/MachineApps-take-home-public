@@ -206,7 +206,29 @@ class MotionController:
                 self._mock_tcp_pose = list(self.connection.get_tcp_pose())
             return list(self._mock_tcp_pose)
         return list(self.connection.get_tcp_pose())
-    
+
+    def _poses_reachable(self, poses: Sequence[list[float]], action: str) -> bool:
+        """
+        Check every pose of a sequence has an IK solution before any of them
+        is commanded. An unreachable moveJ_IK target makes the controller kill
+        the RTDE control script, so it must never be sent. Mock mode has no IK
+        solver and skips the check.
+        """
+        if self.connection.is_mock_mode():
+            return True
+        ctrl = self.connection.control
+        if ctrl is None:
+            return True
+        for pose in poses:
+            if not ctrl.getInverseKinematicsHasSolution(pose):
+                logger.error(
+                    "Aborting %s: pose %s has no inverse kinematics solution (outside robot workspace)",
+                    action,
+                    pose,
+                )
+                return False
+        return True
+
     def move_to_home(self) -> bool:
         """
         Move robot to home/safe position.
@@ -231,6 +253,9 @@ class MotionController:
 
         action = "pick" if close_on_target else "place"
         logger.info("Starting %s at %s", action, target_pose[:3])
+
+        if not self._poses_reachable((approach_pose, target_pose), action):
+            return False
 
         if close_on_target and self._gripper_closed:
             logger.info("Gripper closed before pick; opening first")
@@ -312,7 +337,7 @@ class MotionController:
             True if gripper opened successfully.
         """
         self._gripper_closed = False
-        logger.info("[MOCK] Gripper opened")
+        logger.info("MOCK Gripper opened")
         return True
     
     def close_gripper(self) -> bool:
@@ -323,7 +348,7 @@ class MotionController:
             True if gripper closed successfully.
         """
         self._gripper_closed = True
-        logger.info("[MOCK] Gripper closed")
+        logger.info("MOCK Gripper closed")
         return True
     
     def _move_linear(
