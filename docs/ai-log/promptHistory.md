@@ -344,3 +344,19 @@ Paste earlier prompts here as B1, B2, … with `(backfilled)` in the heading. Li
 - **Outcome:** Rewrote the 2026-12-07 Learnings section in docs/ai-log/workNotes.md as prose matching the 2026-12-02 section; tests not run.
 - **Verified by me:**
 
+## 36 — 2026-12-07
+
+- **Tool:** Cursor
+- **Model:** Grok 4.7
+- **Intent:** Add a lessons-learned section on the motion-model rework (prompts.log #36)
+- **Outcome:** Added a Lessons learned subsection under 2026-12-07 in docs/ai-log/workNotes.md
+- **Verified by me:**
+
+## 37 — 2026-12-07
+
+- **Tool:** Cursor
+- **Model:** Grok 4.7
+- **Intent:** Add the settled motion, yaw, queue, reset, stop, and timeout assumptions to the work notes (prompts.log #37)
+- **Outcome:** Added assumptions A2–A10 to the Assumptions table in docs/ai-log/workNotes.md; tests not run.
+- **Verified by me:**
+
