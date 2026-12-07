@@ -25,6 +25,9 @@ The recording below walks through a single pick-and-place cycle using the config
 
 ![Single pick and place demo](single-pick-place-demo.gif)
 
+Full pallet with rotated pick payloads workflow:
+
+![Full pallet workflow demo](full-pallet-workflow.gif)
 
 ---
 

@@ -6,6 +6,62 @@ Append-only. See `skills/dev-journal/`. See prompts.log for detailed prompts.
 
 Paste earlier prompts here as B1, B2, … with `(backfilled)` in the heading. Live log starts at 1 below.
 
+## B0 — 2026-12-02
+
+- **Tool:** Gemini
+- **Model:** Auto
+- **Intent:** Connect 3x3 rotation matrices inside 4x4 homogeneous transforms and convert points both ways between the camera frame and the robot base (prompts.log #B0)
+- **Outcome:** Asked outside Cursor; no files changed; tests not run.
+- **Verified by me:**
+
+## B1 — 2026-12-02
+
+- **Tool:** Gemini
+- **Model:** Auto
+- **Intent:** Check whether move_to_home() with HOME_JOINTS and _move_joint already works for URSim before changing the controller (prompts.log #B1)
+- **Outcome:** Asked outside Cursor; no files changed; tests not run.
+- **Verified by me:**
+
+## B2 — 2026-12-02
+
+- **Tool:** Gemini
+- **Model:** Auto
+- **Intent:** Separate joint-space wrist angles from Cartesian [rx, ry, rz], and why some orientations jump the wrist (prompts.log #B2)
+- **Outcome:** Asked outside Cursor; no files changed; tests not run.
+- **Verified by me:**
+
+## B3 — 2026-12-02
+
+- **Tool:** Gemini
+- **Model:** Auto
+- **Intent:** Home posture does not lock wrist angles; orientation is set at approach_pose before descent (prompts.log #B3)
+- **Outcome:** Asked outside Cursor; no files changed; tests not run.
+- **Verified by me:**
+
+## B4 — 2026-12-03
+
+- **Tool:** Gemini
+- **Model:** Auto
+- **Intent:** getActualQ() diagnoses a failed approach; it is not a condition for close_gripper() (prompts.log #B4)
+- **Outcome:** Asked outside Cursor; no files changed; tests not run.
+- **Verified by me:**
+
+## B5 — 2026-12-06
+
+- **Tool:** Gemini
+- **Model:** Auto
+- **Intent:** yaw_deg yaws the gripper about vertical at approach_pose before moveL descent (prompts.log #B5)
+- **Outcome:** Asked outside Cursor; no files changed; tests not run.
+- **Verified by me:**
+
+## B6 — 2026-12-06
+
+- **Tool:** Gemini
+- **Model:** Auto
+- **Intent:** Folding yaw by box symmetry versus keeping the detected yaw (prompts.log #B6)
+- **Outcome:** Asked outside Cursor; no files changed; tests not run.
+- **Verified by me:**
+
 ---
 
 ## 1 — 2026-12-02
@@ -206,3 +262,85 @@ Paste earlier prompts here as B1, B2, … with `(backfilled)` in the heading. Li
 - **Intent:** Debug end-to-end run where first pick approach pose has no IK solution in URSim (prompts.log #25)
 - **Outcome:** Root cause: z_mm=0 detections transform to z≈800–832 mm, out of UR5e reach. Per user choice, edited data/camera_detections.json z_mm so boxes land at z=200 mm (URSim IK confirmed all 8 poses solvable) and added T12 IK pre-check in robot/motion.py + tests in test_motion.py; tickets.md T12 CONFIRM answered; Docker 208 passed.
 - **Verified by me:**
+
+## 26 — 2026-12-06
+
+- **Tool:** Cursor
+- **Model:** unknown
+- **Intent:** Add single-pick-place-demo.gif and workflow description to README Working Demo section (prompts.log #26)
+- **Outcome:** Updated exercises/vision-palletizer/README.md (Working Demo section, TOC link, single-pick-place-demo.gif); docs-only, no tests run.
+- **Verified by me:**
+
+## 27 — 2026-12-06
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** Plan T11 gripper yaw for rotated boxes; compare ways to handle rotated boxes against my yaw-on-approach, vertical descend/retract approach (prompts.log #27)
+- **Outcome:** Plan only (yaw relative to camera yaw 0, symmetry fold chosen); options A/B/C compared; no files changed.
+- **Verified by me:**
+
+## 28 — 2026-12-06
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** Ask what the place orientation is when the pick keeps the angled grip through the retract (prompts.log #28)
+- **Outcome:** Answered: place at default orientation, wrist unwinds during joint-space transit; no files changed.
+- **Verified by me:**
+
+## 29 — 2026-12-06
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** Implement T11 plan: yaw from /vision/detect to yawed pick orientation, orientation-hold guard on moveL (prompts.log #29)
+- **Outcome:** Changed transforms/coordinate.py (camera_yaw_to_robot_yaw, fold_symmetric_yaw, yawed_orientation, orientation_delta_rad), robot/motion.py (moveL orientation guard), palletizer/state_machine.py (4-tuple queue, folded yawed pick orientation), api/routes.py (queue yaw), tests + tickets.md T11; Docker 257 passed, 2 pre-existing test_routes failures (configure invalid-value UnboundLocalError, stop reset hint).
+- **Verified by me:**
+
+## 30 — 2026-12-07
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** Arm does not home when the detection queue runs out after a place (prompts.log #30)
+- **Outcome:** Per user choice (home then wait; home on cycle complete): palletizer/state_machine.py adds queue_empty (PLACING -> HOMING -> PICKING) and routes cycle_complete via HOMING (home-only) to IDLE; tests/test_state_machine.py +6 tests, 2 updated; Docker 263 passed, 1 pre-existing test_routes configure failure.
+- **Verified by me:**
+
+## 31 — 2026-12-07
+
+- **Tool:** Cursor
+- **Model:** Claude Opus 5.5
+- **Intent:** No visible wrist rotation on yawed picks in URSim; use _move_joint with updated wrist angle for the angled pick (prompts.log #31)
+- **Outcome:** Cause: yaw was folded into the moveJ_IK transit (home tool yaw differs ~80° from default). Changed robot/motion.py (transit at default orientation, _turn_wrist q6 -= yaw via _move_joint, then descend), transforms/coordinate.py (yaw_about_base_z), tests (+8), tickets.md T11 AC; sign checked with UR5e FK vs URSim TCP; Docker 274 passed, 1 pre-existing test_routes configure failure.
+- **Verified by me:**
+
+## 32 — 2026-12-07
+
+- **Tool:** Cursor
+- **Model:** Grok 4.7
+- **Intent:** Accept a JSON detections list on /vision/detect and queue it only after every entry validates (prompts.log #32)
+- **Outcome:** Changed api/routes.py (vision/detect takes a JSON object with a detections list, validates every entry, then extends the queue) and tests/test_routes.py; Docker 278 passed, 1 pre-existing configure invalid-value failure.
+- **Verified by me:**
+
+
+## 33 — 2026-12-07
+
+- **Tool:** Cursor
+- **Model:** Grok 4.7
+- **Intent:** Shorten vision-detect success message to poses queued for pick (prompts.log #33)
+- **Outcome:** Changed api/routes.py success message to "Here's the set of poses queued for pick. Done." and tests/test_routes.py; Docker route tests 47 passed, 1 pre-existing configure failure.
+- **Verified by me:**
+
+## 34 — 2026-12-07
+
+- **Tool:** Cursor
+- **Model:** Grok 4.7
+- **Intent:** Backfill outside-Cursor Gemini learning prompts into the journal (prompts.log #34)
+- **Outcome:** Added B0–B6 to docs/ai-log/promptHistory.md and docs/ai-log/prompts.log, and motion/transform learnings to docs/ai-log/workNotes.md; tests not run.
+- **Verified by me:**
+
+## 35 — 2026-12-07
+
+- **Tool:** Cursor
+- **Model:** Grok 4.7
+- **Intent:** Rewrite the 2026-12-07 work notes in the same prose style as the 2026-12-02 Learnings section (prompts.log #35)
+- **Outcome:** Rewrote the 2026-12-07 Learnings section in docs/ai-log/workNotes.md as prose matching the 2026-12-02 section; tests not run.
+- **Verified by me:**
+
