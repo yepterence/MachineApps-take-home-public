@@ -7,6 +7,8 @@ Transform coordinates between camera frame and robot base frame.
 Refer to the README for camera mounting specifications.
 """
 
+from typing import Optional
+
 import numpy as np
 
 # Camera mounting specification in the robot base frame (mm and degrees).
@@ -104,6 +106,150 @@ def robot_to_camera(point_robot: np.ndarray) -> np.ndarray:
     inv_transform = build_inverse_transform(_camera_to_robot_transform())
     point_h = np.array([pt[0], pt[1], pt[2], 1.0], dtype=float)
     return (inv_transform @ point_h)[:3]
+
+
+def camera_yaw_to_robot_yaw(yaw_deg: float) -> float:
+    """
+    Convert a detected box yaw (camera frame) to a rotation about base Z.
+
+    The camera's yaw 0 is the reference: a box at yaw 0 is squared to the
+    default tool orientation. The camera's optical axis is tilted from base Z,
+    so the box's x-axis is projected into the base XY plane rather than the
+    yaw being added directly.
+
+    Args:
+        yaw_deg: Box rotation about camera Z (degrees)
+
+    Returns:
+        Rotation about base Z relative to yaw 0, in radians, in (-pi, pi]
+    """
+    yaw = float(yaw_deg)
+    if not np.isfinite(yaw):
+        raise ValueError(f"yaw_deg must be finite, got {yaw_deg}")
+    if yaw == 0.0:
+        return 0.0
+
+    rotation = build_rotation_matrix(*np.deg2rad(CAMERA_ORIENTATION_DEG))
+
+    def plane_angle(angle_deg: float) -> float:
+        rad = np.deg2rad(angle_deg)
+        axis = rotation @ np.array([np.cos(rad), np.sin(rad), 0.0])
+        return float(np.arctan2(axis[1], axis[0]))
+
+    return fold_symmetric_yaw(plane_angle(yaw) - plane_angle(0.0), 2.0 * np.pi)
+
+
+def fold_symmetric_yaw(yaw_rad: float, period_rad: float) -> float:
+    """
+    Fold a yaw into (-period/2, period/2] using the box's rotational symmetry.
+
+    A rectangular box looks the same every pi, a square one every pi/2, so the
+    smallest equivalent wrist turn is used.
+
+    Args:
+        yaw_rad: Yaw in radians
+        period_rad: Symmetry period in radians (> 0)
+
+    Returns:
+        Equivalent yaw in radians
+    """
+    period = float(period_rad)
+    if not np.isfinite(period) or period <= 0.0:
+        raise ValueError(f"period_rad must be a positive finite number, got {period_rad}")
+    yaw = float(yaw_rad)
+    return yaw - period * float(np.ceil(yaw / period - 0.5))
+
+
+def _rotvec_to_matrix(rotvec: np.ndarray) -> np.ndarray:
+    """Axis-angle rotation vector to 3x3 matrix (Rodrigues)."""
+    angle = float(np.linalg.norm(rotvec))
+    if angle < 1e-12:
+        return np.eye(3)
+    kx, ky, kz = rotvec / angle
+    skew = np.array([[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]])
+    return np.eye(3) + np.sin(angle) * skew + (1.0 - np.cos(angle)) * (skew @ skew)
+
+
+def _matrix_to_rotvec(rotation: np.ndarray) -> np.ndarray:
+    """3x3 matrix to axis-angle rotation vector with angle in [0, pi]."""
+    cos_angle = np.clip((np.trace(rotation) - 1.0) / 2.0, -1.0, 1.0)
+    angle = float(np.arccos(cos_angle))
+    if angle < 1e-12:
+        return np.zeros(3)
+
+    antisym = np.array(
+        [
+            rotation[2, 1] - rotation[1, 2],
+            rotation[0, 2] - rotation[2, 0],
+            rotation[1, 0] - rotation[0, 1],
+        ]
+    )
+    if angle < np.pi - 1e-3:
+        return antisym / (2.0 * np.sin(angle)) * angle
+
+    # Every downward tool pose sits here, where sin(angle) ~ 0 makes the
+    # antisymmetric form unusable; recover the axis from the symmetric part.
+    sym = (rotation + rotation.T) / 2.0
+    outer = (sym - cos_angle * np.eye(3)) / (1.0 - cos_angle)
+    i = int(np.argmax(np.diag(outer)))
+    axis = outer[:, i] / np.sqrt(outer[i, i])
+    axis /= np.linalg.norm(axis)
+    if axis @ antisym < 0.0:
+        axis = -axis
+    return axis * angle
+
+
+def yawed_orientation(rotvec, yaw_rad: float) -> np.ndarray:
+    """
+    Rotate a tool orientation about base Z, keeping its tool axis direction.
+
+    Adding the yaw to the rz component instead would tilt a downward tool,
+    because a downward pose is a pi rotation about a horizontal axis.
+
+    Args:
+        rotvec: [rx, ry, rz] tool orientation (axis-angle, radians)
+        yaw_rad: Rotation about base Z (radians)
+
+    Returns:
+        [rx, ry, rz] of Rz(yaw) @ R(rotvec); the input unchanged when yaw is 0
+    """
+    vec = np.asarray(rotvec, dtype=float)
+    if vec.shape != (3,) or not np.all(np.isfinite(vec)):
+        raise ValueError(f"rotvec must be 3 finite numbers, got {rotvec}")
+    if float(yaw_rad) == 0.0:
+        return vec.copy()
+    rotation = build_rotation_matrix(0.0, 0.0, float(yaw_rad)) @ _rotvec_to_matrix(vec)
+    return _matrix_to_rotvec(rotation)
+
+
+def yaw_about_base_z(base_rotvec, rotvec, tilt_tol_rad: float = 1e-5) -> Optional[float]:
+    """
+    Yaw that turns base_rotvec into rotvec about base Z, or None if the two
+    differ by more than a rotation about base Z (the tool axis also tilted).
+
+    Returns:
+        Yaw in radians, in (-pi, pi], or None
+    """
+    base = _rotvec_to_matrix(np.asarray(base_rotvec, dtype=float))
+    target = _rotvec_to_matrix(np.asarray(rotvec, dtype=float))
+    relative = target @ base.T
+    tilt = float(np.arccos(np.clip(relative[2, 2], -1.0, 1.0)))
+    if tilt > tilt_tol_rad:
+        return None
+    return float(np.arctan2(relative[1, 0], relative[0, 0]))
+
+
+def orientation_delta_rad(rotvec_a, rotvec_b) -> float:
+    """
+    Angle of the rotation between two orientations, in radians [0, pi].
+
+    Compared as matrices because near pi a rotation vector and its negation
+    are the same orientation.
+    """
+    a = _rotvec_to_matrix(np.asarray(rotvec_a, dtype=float))
+    b = _rotvec_to_matrix(np.asarray(rotvec_b, dtype=float))
+    cos_angle = np.clip((np.trace(a.T @ b) - 1.0) / 2.0, -1.0, 1.0)
+    return float(np.arccos(cos_angle))
 
 
 def build_homogeneous_transform(

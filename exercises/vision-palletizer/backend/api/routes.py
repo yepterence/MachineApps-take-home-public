@@ -24,11 +24,11 @@ router = APIRouter()
 
 RUNNING_STATES = (PalletizerState.HOMING, PalletizerState.PICKING, PalletizerState.PLACING)
 
-STOP_HINT = "Stop the running cycle with POST /palletizer/stop, then retry."
-RESET_HINT = "Clear the fault with POST /palletizer/reset, then retry."
-CONFIGURE_HINT = "Configure the pallet with POST /palletizer/configure, then retry."
-DETECT_HINT = "Send box detections with POST /palletizer/vision/detect."
+STOP_HINT = "Stop the running cycle, then retry."
+RESET_HINT = "Reset the fault, then retry."
+CONFIGURE_HINT = "Configure your pallet first, then try starting again."
 MISSING_FIELD_MESSAGE = "Missing field required for palletizing operation"
+VISION_MISSING_FIELD_MESSAGE = "Missing field required for vision detection"
 
 
 # ============================================================================
@@ -200,6 +200,7 @@ async def configure_palletizer(
         if missing:
             logger.warning("%s rejected (422): missing fields %s", action, missing)
             raise HTTPException(status_code=422, detail=MISSING_FIELD_MESSAGE)
+        raise RequestValidationError(exc.errors())
 
     box_size_mm = (config.box_width_mm, config.box_depth_mm, config.box_height_mm)
     origin_mm = (config.pallet_origin_x_mm, config.pallet_origin_y_mm, config.pallet_origin_z_mm)
@@ -264,7 +265,7 @@ async def start_palletizer(machine: Palletizer):
     queued = len(machine.context.pending_detections_mm)
     message = f"Palletizing started: homing, then {boxes} boxes ({queued} detections queued)."
     if queued < boxes:
-        message += f" {DETECT_HINT}"
+        message += f"Box queue is empty."
     return CommandResponse(success=True, message=message)
 
 
@@ -338,50 +339,118 @@ async def get_status(machine: Palletizer):
     return StatusResponse(**machine.progress)
 
 
-@router.post("/vision/detect", response_model=CommandResponse)
-async def simulate_vision_detection(detection: VisionDetection, machine: Palletizer):
+@router.post(
+    "/vision/detect",
+    response_model=CommandResponse,
+    openapi_extra={
+        "requestBody": {
+            "content": {"application/json": {"schema": {
+                "type": "object",
+                "required": ["detections"],
+                "properties": {
+                    "description": {"type": "string"},
+                    "detections": {"type": "array", "items": VisionDetection.model_json_schema()},
+                },
+            }}},
+            "required": True,
+        },
+    },
+)
+async def simulate_vision_detection(
+    machine: Palletizer,
+    payload: Annotated[Optional[dict], Body()] = None,
+):
     """
-    Simulate a vision detection event.
-    
-    In a real system, this would come from the vision system.
-    For this exercise, use this endpoint to simulate box detections.
-    
-    The coordinates are in the camera frame and must be transformed
-    to the robot frame before use.
+    Queue a batch of vision detections.
+
+    The body is a JSON object in the shape of camera_detections.json.
+    `detections` is a list; every entry is validated, and the queue is
+    extended only when the whole list is usable.
     """
     action = "Vision detect"
-    camera_mm = (detection.x_mm, detection.y_mm, detection.z_mm)
+    # Body() only parses application/json. Anything else never arrives as an object.
+    if not isinstance(payload, dict):
+        raise _rejected(
+            action, 422, "request body must be a JSON object",
+            "Send application/json with a detections list, as in camera_detections.json.",
+        )
+    if "detections" not in payload:
+        logger.warning("%s rejected (422): missing fields ['detections']", action)
+        raise HTTPException(status_code=422, detail="detections key missing")
+    raw_detections = payload["detections"]
+    if not isinstance(raw_detections, list):
+        raise RequestValidationError([{
+            "type": "list_type", "loc": ("body", "detections"),
+            "msg": "Input should be a valid list", "input": raw_detections,
+        }])
+
+    detections: list[VisionDetection] = []
+    missing: list[str] = []
+    errors: list[dict] = []
+    for index, item in enumerate(raw_detections):
+        try:
+            detections.append(VisionDetection.model_validate(item))
+        except ValidationError as exc:
+            for error in exc.errors():
+                loc = ("body", "detections", index, *error["loc"])
+                if error["type"] == "missing":
+                    missing.append(".".join(map(str, loc[1:])))
+                else:
+                    errors.append({**error, "loc": loc})
+    if missing:
+        logger.warning("%s rejected (422): missing fields %s", action, missing)
+        raise HTTPException(status_code=422, detail=VISION_MISSING_FIELD_MESSAGE)
+    if errors:
+        logger.warning(
+            "%s rejected (422): %s",
+            action,
+            [
+                {"field": ".".join(map(str, e["loc"][1:])), "message": e.get("msg", "invalid value")}
+                for e in errors
+            ],
+        )
+        raise RequestValidationError(errors)
+
     state = machine.current_state
-    logger.info("API vision detect requested in state %s: camera %s mm", state.name, _fmt_mm(camera_mm))
+    logger.info(
+        "API vision detect requested in state %s: %d detection(s)",
+        state.name, len(detections),
+    )
     # Queued detections survive reset, so a stale one would be picked on the next cycle.
     if state == PalletizerState.FAULT:
         raise _rejected(action, 409, "palletizer is in FAULT", RESET_HINT)
 
-    try:
-        robot_mm = camera_to_robot(np.array(camera_mm, dtype=float))
-    except ValueError as exc:
-        logger.warning("%s transform failed for camera %s mm: %s", action, _fmt_mm(camera_mm), exc)
+    # Validate every entry before touching the queue so one bad box drops the batch.
+    prepared: list[tuple[tuple[float, float, float], float]] = []
+    transform_failed = False
+    for detection in detections:
+        camera_mm = (float(detection.x_mm), float(detection.y_mm), float(detection.z_mm))
+        try:
+            camera_to_robot(np.array(camera_mm, dtype=float))
+        except ValueError as exc:
+            transform_failed = True
+            logger.warning("%s transform failed for camera %s mm: %s", action, _fmt_mm(camera_mm), exc)
+            continue
+        except Exception:
+            logger.exception("%s failed", action)
+            raise _internal_error(action)
+        yaw_deg = 0.0 if detection.yaw_deg is None else float(detection.yaw_deg)
+        prepared.append((camera_mm, yaw_deg))
+    if transform_failed:
         raise _rejected(
             action, 400, "detection could not be transformed to the robot frame",
             "Send finite x_mm, y_mm and z_mm values in the camera frame.",
         )
-    except Exception:
-        logger.exception("%s failed", action)
-        raise _internal_error(action)
 
-    # PICKING re-runs camera_to_robot when it consumes this entry and records pick_position.
-    machine.context.pending_detections_mm.append(camera_mm)
-    queued = len(machine.context.pending_detections_mm)
-    logger.info(
-        "Detection queued (%d pending): camera %s mm -> robot %s mm",
-        queued, _fmt_mm(camera_mm), _fmt_mm(robot_mm),
+    # PICKING re-runs camera_to_robot when it consumes an entry and records pick_position.
+    machine.context.pending_detections_mm.extend(
+        (*camera_mm, yaw_deg) for camera_mm, yaw_deg in prepared
     )
+    log_message = f"Poses queued for pick ({len(prepared)} added)"
+    logger.info(log_message)
     return CommandResponse(
         success=True,
-        message=(
-            f"Detection queued ({queued} pending): camera {_fmt_mm(camera_mm)} mm "
-            f"-> robot {_fmt_mm(robot_mm)} mm."
-        ),
+        message=log_message,
     )
 
 

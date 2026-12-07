@@ -18,7 +18,12 @@ from state_machine.defs import StateGroup, State, Trigger
 from state_machine.decorators import on_enter_state, on_state_change
 
 from palletizer.grid import calculate_place_positions
-from transforms.coordinate import camera_to_robot
+from transforms.coordinate import (
+    camera_to_robot,
+    camera_yaw_to_robot_yaw,
+    fold_symmetric_yaw,
+    yawed_orientation,
+)
 
 if TYPE_CHECKING:
     from robot.motion import MotionController
@@ -52,6 +57,7 @@ class Triggers:
     finished_picking = Trigger("finished_picking")
     finished_placing = Trigger("finished_placing")
     cycle_complete = Trigger("cycle_complete")
+    queue_empty = Trigger("queue_empty")
     stop = Trigger("stop")
     rehome = Trigger("rehome")
     finished_rehoming = Trigger("finished_rehoming")
@@ -64,7 +70,10 @@ TRANSITIONS = [
     Triggers.finished_homing.transition(States.running.homing, States.running.picking),
     Triggers.finished_picking.transition(States.running.picking, States.running.placing),
     Triggers.finished_placing.transition(States.running.placing, States.running.picking),
-    Triggers.cycle_complete.transition(States.running.placing, "ready"),
+    # Both home the arm: cycle_complete then ends in IDLE (finished_rehoming),
+    # queue_empty waits in PICKING for the next detection (finished_homing).
+    Triggers.cycle_complete.transition(States.running.placing, States.running.homing),
+    Triggers.queue_empty.transition(States.running.placing, States.running.homing),
     Triggers.stop.transition(States.running.homing, "ready"),
     Triggers.stop.transition(States.running.picking, "ready"),
     Triggers.stop.transition(States.running.placing, "ready"),
@@ -81,8 +90,8 @@ class PalletizerContext:
     current_box_index: int = 0
     total_boxes: int = 0
     spacing_mm: float = 10.0
-    # Camera-frame detections (mm), oldest first; PICKING consumes one per box.
-    pending_detections_mm: deque[tuple[float, float, float]] = field(default_factory=deque)
+    # Camera-frame detections (x, y, z mm, yaw deg), oldest first; PICKING consumes one per box.
+    pending_detections_mm: deque[tuple[float, float, float, float]] = field(default_factory=deque)
     # Robot-frame (mm) result of the latest pick transform.
     pick_position: Optional[tuple[float, float, float]] = None
     place_positions: list[tuple[float, float, float]] = field(default_factory=list)
@@ -120,7 +129,7 @@ class PalletizerStateMachine(StateMachine):
         # entry of the same state (e.g. stop then start) cannot advance this one.
         self._step_token = 0
         self._logged_state = self.state
-        # True when HOMING was entered by reset(): finish in IDLE instead of starting a cycle.
+        # True when HOMING was entered by reset() or cycle completion: finish in IDLE instead of picking.
         self._home_only = False
     
     @property
@@ -309,7 +318,7 @@ class PalletizerStateMachine(StateMachine):
 
     async def _home_step(self, token: int) -> None:
         home_only = self._home_only
-        logger.info("Homing started%s", " (reset)" if home_only else "")
+        logger.info("Homing started%s", " (ending in IDLE)" if home_only else "")
         await self._run_motion(
             token,
             States.running.homing.name,
@@ -330,17 +339,27 @@ class PalletizerStateMachine(StateMachine):
             return
 
         try:
-            robot_mm = camera_to_robot(np.asarray(detection, dtype=float))
-        except ValueError as exc:
+            x, y, z, yaw_deg = detection
+            robot_mm = camera_to_robot(np.asarray((x, y, z), dtype=float))
+            tool_yaw = self._pick_tool_yaw(yaw_deg)
+        except (TypeError, ValueError) as exc:
             self.fault(f"Picking box {box} failed: invalid detection {detection}: {exc}")
             return
 
+        orientation = None
+        if self.motion is not None:
+            orientation = [
+                float(v) for v in yawed_orientation(self.motion.get_default_orientation(), tool_yaw)
+            ]
+
         self.context.pick_position = (float(robot_mm[0]), float(robot_mm[1]), float(robot_mm[2]))
         logger.info(
-            "Picking box %s: camera %s mm -> robot %s mm",
+            "Picking box %s: camera %s mm yaw %.1f deg -> robot %s mm, tool yaw %.1f deg",
             box,
-            _fmt_mm(detection),
+            _fmt_mm((x, y, z)),
+            float(yaw_deg),
             _fmt_mm(robot_mm),
+            float(np.degrees(tool_yaw)),
         )
         await self._run_motion(
             token,
@@ -348,9 +367,15 @@ class PalletizerStateMachine(StateMachine):
             f"Picking box {box}",
             self.PICK_TIMEOUT_S,
             "move_to_pick",
-            ([float(v) / 1000.0 for v in robot_mm],),
+            ([float(v) / 1000.0 for v in robot_mm], orientation),
             lambda: Triggers.finished_picking.name,
         )
+
+    def _pick_tool_yaw(self, yaw_deg: float) -> float:
+        """Base-Z tool yaw for a detection, folded to the smallest equivalent wrist turn."""
+        box_x, box_y, _ = self.context.box_size_mm
+        period = np.pi / 2.0 if np.isclose(box_x, box_y) else np.pi
+        return fold_symmetric_yaw(camera_yaw_to_robot_yaw(yaw_deg), period)
 
     async def _place_step(self, token: int) -> None:
         state_name = States.running.placing.name
@@ -367,8 +392,13 @@ class PalletizerStateMachine(StateMachine):
         def on_success() -> str:
             self.context.current_box_index = index + 1
             if self.context.current_box_index >= len(positions):
-                logger.info("Cycle complete: %d boxes placed", self.context.current_box_index)
+                logger.info("Cycle complete: %d boxes placed; homing", self.context.current_box_index)
+                self._home_only = True
                 return Triggers.cycle_complete.name
+            if not self.context.pending_detections_mm:
+                logger.info("Detection queue empty after box %s; homing to wait for the next detection", box)
+                self._home_only = False
+                return Triggers.queue_empty.name
             return Triggers.finished_placing.name
 
         await self._run_motion(

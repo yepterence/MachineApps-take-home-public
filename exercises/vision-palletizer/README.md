@@ -8,6 +8,7 @@ Build a backend service that coordinates a **Universal Robots (UR5e)** to pick i
 
 ## Table of Contents
 
+- [Working Demo](#working-demo)
 - [Quick Start](#quick-start)
 - [Technical Specifications](#technical-specifications)
 - [Requirements](#requirements)
@@ -15,6 +16,15 @@ Build a backend service that coordinates a **Universal Robots (UR5e)** to pick i
 - [Project Structure](#project-structure)
 - [Resources](#resources)
 - [Submission](#submission)
+
+---
+
+## Working Demo
+
+The recording below walks through a single pick-and-place cycle using the configured API endpoints: **configure** the pallet layout, **detect** items, then **start** the pick-and-place workflow.
+
+![Single pick and place demo](single-pick-place-demo.gif)
+
 
 ---
 

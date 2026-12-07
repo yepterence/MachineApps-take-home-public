@@ -157,9 +157,12 @@ Size: S
 ### T11 — Gripper yaw adjustment for rotated boxes
 Depends on: T1, T4, T9
 Problem: `move_to_pick`/`move_to_place` accept an `orientation` override but nothing currently derives it from detection `yaw_deg`. Need the detected box yaw to rotate the tool about its downward Z axis.
-- Given a detection with `yaw_deg=15` in camera frame, when the pick position is computed, then the resulting TCP orientation's Z-rotation component reflects the detection yaw combined with the camera mounting yaw (not just the default downward orientation).
+- Given a detection with `yaw_deg=15` in camera frame, when the pick position is computed, then the TCP orientation is `get_default_orientation()` rotated about base Z by the detection yaw projected through the full camera mounting rotation (≈14.9°), and the tool Z axis stays vertical.
 - Given `yaw_deg=0`, when the pick position is computed, then the orientation equals `get_default_orientation()` unchanged.
-Files: `backend/transforms/coordinate.py`, `backend/robot/motion.py`, `backend/palletizer/state_machine.py`
+- Given a box yaw beyond the box's symmetry (e.g. 100° on a rectangular box), when the pick orientation is built, then the yaw is folded to the equivalent smallest wrist turn ((-90°, 90°] rectangular, (-45°, 45°] square).
+- Given a vertical descent or retract, when `_move_linear` is asked to change orientation by more than ~0.5°, then it raises `ValueError` and sends no move (error path).
+- Given a yawed pick/place target, when the sequence runs, then it transits with `moveJ_IK` at the default orientation, turns only wrist 3 by -yaw with `_move_joint` at approach height, then descends and retracts holding the yaw; if joints cannot be read or the wrist move fails, it aborts before descending (error path). (decision: user, 2026-12-07)
+Files: `backend/transforms/coordinate.py`, `backend/robot/motion.py`, `backend/palletizer/state_machine.py`, `backend/api/routes.py`, `backend/tests/test_coordinate.py`, `backend/tests/test_motion.py`, `backend/tests/test_state_machine.py`, `backend/tests/test_routes.py`
 Size: S
 → Satisfies **Bonus #11** (links back to T1 and T9).
 
@@ -298,7 +301,7 @@ Answer: Use the controller's own IK check (`getInverseKinematicsHasSolution`) on
 CONFIRM (product intent/authority): For Bonus #11, how should a detected box's `yaw_deg` combine with the fixed downward tool orientation to produce the final TCP orientation — simple addition to the Z-axis-angle component, or a full rotation-matrix composition with the base orientation?
 Default if unconfirmed: Add the detection yaw (converted to radians, adjusted for camera mounting yaw) directly to the Z component of the default downward axis-angle orientation.
 Blocks: T11
-Answer: ___ (from: ___)
+Answer: Camera yaw_deg=0 is the reference (box squared to get_default_orientation()); other yaws are rotations from it, projected through the camera rotation into the base XY plane and composed as Rz(dpsi) @ R_default (not added to rz, which tilts the tool). Fold by box symmetry to minimise the wrist turn. (from: user, 2026-12-06)
 ```
 
 ```text

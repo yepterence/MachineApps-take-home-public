@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -71,8 +72,24 @@ def _call_rejected(coro) -> HTTPException:
 
 
 def _detection(index: int = 0) -> VisionDetection:
-    x, y, z = _camera_detections(index + 1)[index]
-    return VisionDetection(x_mm=x, y_mm=y, z_mm=z)
+    x, y, z, yaw = _camera_detections(index + 1)[index]
+    return VisionDetection(x_mm=x, y_mm=y, z_mm=z, yaw_deg=yaw)
+
+
+def _detection_item(index: int = 0, **overrides) -> dict:
+    detection = _detection(index)
+    item = {
+        "x_mm": detection.x_mm,
+        "y_mm": detection.y_mm,
+        "z_mm": detection.z_mm,
+        "yaw_deg": detection.yaw_deg,
+    }
+    item.update(overrides)
+    return item
+
+
+def _detections_payload(*items: dict) -> dict:
+    return {"detections": list(items)}
 
 
 class TestStateMachineDependency:
@@ -122,13 +139,11 @@ class TestConfigureRoute:
         exc = asyncio.run(scenario())
         assert exc.status_code == 409
         assert exc.detail.startswith("Configure rejected: palletizer is running (HOMING)")
-        assert "POST /palletizer/stop" in exc.detail
 
     def test_configure_in_fault_returns_409_with_reset_hint(self):
         exc = _call_rejected(configure_palletizer(_faulted(), CONFIG))
         assert exc.status_code == 409
         assert exc.detail.startswith("Configure rejected: palletizer is in FAULT")
-        assert "POST /palletizer/reset" in exc.detail
 
     def test_non_finite_origin_is_rejected_by_model(self):
         with pytest.raises(ValidationError):
@@ -171,14 +186,17 @@ class TestStartRoute:
 
         assert exc.status_code == 409
         assert exc.detail.startswith("Start rejected: palletizer is not configured")
-        assert "POST /palletizer/configure" in exc.detail
         assert machine.current_state == PalletizerState.IDLE
 
     def test_start_when_configured_runs_full_cycle(self):
         motion = FakeMotion()
         machine = _machine(motion, configured=True)
-        for i in range(4):
-            asyncio.run(simulate_vision_detection(_detection(i), machine))
+        asyncio.run(
+            simulate_vision_detection(
+                machine,
+                _detections_payload(*(_detection_item(i) for i in range(4))),
+            )
+        )
 
         async def scenario():
             response = await start_palletizer(machine)
@@ -205,13 +223,11 @@ class TestStartRoute:
 
         response = asyncio.run(scenario())
         assert "0 detections queued" in response.message
-        assert "POST /palletizer/vision/detect" in response.message
 
     def test_start_in_fault_returns_409_with_reset_hint(self):
         exc = _call_rejected(start_palletizer(_faulted()))
         assert exc.status_code == 409
         assert exc.detail.startswith("Start rejected: palletizer is in FAULT")
-        assert "POST /palletizer/reset" in exc.detail
 
     def test_start_while_running_returns_409_with_stop_hint(self):
         release = threading.Event()
@@ -229,7 +245,6 @@ class TestStartRoute:
 
         exc = asyncio.run(scenario())
         assert exc.status_code == 409
-        assert "POST /palletizer/stop" in exc.detail
 
     def test_internal_failure_returns_generic_500_and_logs_cause(self, caplog):
         caplog.set_level(logging.INFO, logger=ROUTES_LOGGER)
@@ -271,14 +286,11 @@ class TestStopRoute:
         assert response.success is True
         assert machine.current_state == PalletizerState.IDLE
         assert motion.stop_calls >= 1
-        assert "POST /palletizer/reset" in response.message
-        assert "POST /palletizer/start" in response.message
 
     def test_stop_in_fault_returns_409_with_reset_hint(self):
         exc = _call_rejected(stop_palletizer(_faulted()))
         assert exc.status_code == 409
         assert exc.detail.startswith("Stop rejected: palletizer is in FAULT")
-        assert "POST /palletizer/reset" in exc.detail
 
 
 class TestResetRoute:
@@ -314,7 +326,6 @@ class TestResetRoute:
         exc = asyncio.run(scenario())
         assert exc.status_code == 409
         assert exc.detail.startswith("Reset rejected: palletizer is running (HOMING)")
-        assert "POST /palletizer/stop" in exc.detail
 
 
 class TestStatusRoute:
@@ -334,19 +345,121 @@ class TestStatusRoute:
 
 
 class TestVisionDetectRoute:
-    def test_detection_is_queued_in_camera_frame_and_reports_robot_frame(self, caplog):
+    def test_detection_is_queued_in_camera_frame(self, caplog):
         caplog.set_level(logging.INFO, logger=ROUTES_LOGGER)
         machine = _machine()
-        detection = VisionDetection(x_mm=50.0, y_mm=-30.0, z_mm=10.0, yaw_deg=15.0)
+        payload = _detections_payload(
+            {"x_mm": 50.0, "y_mm": -30.0, "z_mm": 10.0, "yaw_deg": 15.0}
+        )
 
-        response = asyncio.run(simulate_vision_detection(detection, machine))
+        response = asyncio.run(simulate_vision_detection(machine, payload))
 
-        robot = camera_to_robot(np.array([50.0, -30.0, 10.0]))
         assert response.success is True
-        assert list(machine.context.pending_detections_mm) == [(50.0, -30.0, 10.0)]
-        assert "1 pending" in response.message
-        assert f"({robot[0]:.1f}, {robot[1]:.1f}, {robot[2]:.1f})" in response.message
+        assert list(machine.context.pending_detections_mm) == [(50.0, -30.0, 10.0, 15.0)]
+        assert response.message == "Poses queued for pick (1 added)"
         assert any("API vision detect requested" in r.getMessage() for r in caplog.records)
+
+    def test_missing_yaw_is_queued_as_zero(self):
+        machine = _machine()
+        payload = _detections_payload(
+            {"x_mm": 50.0, "y_mm": -30.0, "z_mm": 10.0, "yaw_deg": None}
+        )
+
+        asyncio.run(simulate_vision_detection(machine, payload))
+
+        assert list(machine.context.pending_detections_mm) == [(50.0, -30.0, 10.0, 0.0)]
+
+    def test_detections_list_extends_queue_only_after_every_entry_validates(self):
+        machine = _machine()
+        machine.context.pending_detections_mm.append((1.0, 2.0, 3.0, 4.0))
+        payload = json.loads(
+            (Path(__file__).resolve().parent.parent / "data" / "camera_detections.json").read_text()
+        )
+
+        response = asyncio.run(simulate_vision_detection(machine, payload))
+
+        queued = [
+            (item["x_mm"], item["y_mm"], item["z_mm"], item["yaw_deg"])
+            for item in payload["detections"]
+        ]
+        assert response.success is True
+        assert list(machine.context.pending_detections_mm) == [(1.0, 2.0, 3.0, 4.0), *queued]
+        assert response.message == f"Poses queued for pick ({len(queued)} added)"
+
+    def test_invalid_entry_does_not_extend_the_queue(self):
+        machine = _machine()
+        machine.context.pending_detections_mm.append((1.0, 2.0, 3.0, 4.0))
+        payload = _detections_payload(
+            _detection_item(0),
+            {"y_mm": 1.0, "z_mm": 2.0, "yaw_deg": 0.0},
+        )
+
+        exc = _call_rejected(simulate_vision_detection(machine, payload))
+
+        assert exc.status_code == 422
+        assert exc.detail == "Missing field required for vision detection"
+        assert list(machine.context.pending_detections_mm) == [(1.0, 2.0, 3.0, 4.0)]
+
+    def test_detections_must_be_a_list(self):
+        machine = _machine()
+        with pytest.raises(RequestValidationError):
+            asyncio.run(
+                simulate_vision_detection(
+                    machine,
+                    {"detections": {"x_mm": 1.0, "y_mm": 2.0, "z_mm": 3.0}},
+                )
+            )
+        assert list(machine.context.pending_detections_mm) == []
+
+    def test_missing_detections_key_returns_422(self):
+        machine = _machine()
+        machine.context.pending_detections_mm.append((1.0, 2.0, 3.0, 4.0))
+        exc = _call_rejected(
+            simulate_vision_detection(machine, {"description": "no detections here"})
+        )
+
+        assert exc.status_code == 422
+        assert exc.detail == "detections key missing"
+        assert list(machine.context.pending_detections_mm) == [(1.0, 2.0, 3.0, 4.0)]
+
+    def test_non_object_entry_is_rejected_with_its_index(self):
+        machine = _machine()
+        payload = _detections_payload(_detection_item(0), 5)
+
+        with pytest.raises(RequestValidationError) as exc_info:
+            asyncio.run(simulate_vision_detection(machine, payload))
+
+        locs = [error["loc"] for error in exc_info.value.errors()]
+        assert locs == [("body", "detections", 1)]
+        assert list(machine.context.pending_detections_mm) == []
+
+    def test_every_invalid_entry_is_reported_by_index(self):
+        machine = _machine()
+        payload = _detections_payload(
+            _detection_item(0, x_mm="not a number"),
+            _detection_item(1),
+            _detection_item(2, z_mm="also bad"),
+        )
+
+        with pytest.raises(RequestValidationError) as exc_info:
+            asyncio.run(simulate_vision_detection(machine, payload))
+
+        locs = [error["loc"] for error in exc_info.value.errors()]
+        assert locs == [("body", "detections", 0, "x_mm"), ("body", "detections", 2, "z_mm")]
+        assert list(machine.context.pending_detections_mm) == []
+
+    def test_non_json_object_is_rejected(self):
+        machine = _machine()
+        exc = _call_rejected(
+            simulate_vision_detection(
+                machine,
+                [{"x_mm": 1.0, "y_mm": 2.0, "z_mm": 3.0, "yaw_deg": 0.0}],
+            )
+        )
+
+        assert exc.status_code == 422
+        assert exc.detail.startswith("Vision detect rejected: request body must be a JSON object")
+        assert list(machine.context.pending_detections_mm) == []
 
     def test_queued_detection_is_picked_at_transformed_position(self):
         motion = FakeMotion()
@@ -355,7 +468,7 @@ class TestVisionDetectRoute:
             configure_palletizer(machine, {**CONFIG, "rows": 1, "cols": 1})
         )
         detection = _detection()
-        asyncio.run(simulate_vision_detection(detection, machine))
+        asyncio.run(simulate_vision_detection(machine, _detections_payload(_detection_item())))
 
         async def scenario():
             await start_palletizer(machine)
@@ -368,11 +481,10 @@ class TestVisionDetectRoute:
 
     def test_detection_in_fault_returns_409_and_is_not_queued(self):
         machine = _faulted()
-        exc = _call_rejected(simulate_vision_detection(_detection(), machine))
+        exc = _call_rejected(simulate_vision_detection(machine, _detections_payload(_detection_item())))
 
         assert exc.status_code == 409
         assert exc.detail.startswith("Vision detect rejected: palletizer is in FAULT")
-        assert "POST /palletizer/reset" in exc.detail
         assert len(machine.context.pending_detections_mm) == 0
 
     def test_non_finite_detection_is_rejected_by_model(self):
@@ -380,17 +492,26 @@ class TestVisionDetectRoute:
             VisionDetection(x_mm=float("nan"), y_mm=0.0, z_mm=0.0)
 
     def test_transform_failure_returns_400_without_internal_detail(self, monkeypatch):
-        def broken_transform(_point):
-            raise ValueError("point must have shape (3,)")
+        calls = {"n": 0}
+
+        def broken_transform(point):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise ValueError("point must have shape (3,)")
+            return camera_to_robot(point)
 
         monkeypatch.setattr("api.routes.camera_to_robot", broken_transform)
         machine = _machine()
-        exc = _call_rejected(simulate_vision_detection(_detection(), machine))
+        machine.context.pending_detections_mm.append((1.0, 2.0, 3.0, 4.0))
+        payload = _detections_payload(_detection_item(0), _detection_item(1))
+        exc = _call_rejected(simulate_vision_detection(machine, payload))
+
+        assert calls["n"] == 2
 
         assert exc.status_code == 400
         assert exc.detail.startswith("Vision detect rejected: detection could not be transformed")
         assert "shape" not in exc.detail
-        assert len(machine.context.pending_detections_mm) == 0
+        assert list(machine.context.pending_detections_mm) == [(1.0, 2.0, 3.0, 4.0)]
 
 
 class TestRequestValidationHandler:

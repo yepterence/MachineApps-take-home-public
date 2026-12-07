@@ -11,6 +11,7 @@ import pytest
 
 from robot.connection import RobotConnection
 from robot.motion import MotionController
+from transforms.coordinate import orientation_delta_rad, yawed_orientation
 
 
 class _FakeAsyncStatus:
@@ -82,7 +83,14 @@ class _FakeRTDEControl:
         acceleration: float = 1.0,
         asynchronous: bool = False,
     ) -> bool:
-        return self._record_and_check("moveJ", joints, velocity, acceleration, asynchronous)
+        ok = self._record_and_check("moveJ", joints, velocity, acceleration, asynchronous)
+        if ok and self._completes("moveJ"):
+            # Wrist 3 turns the downward tool about its own Z, i.e. about base Z by -dq6.
+            dq6 = joints[5] - self._connection.current_q[5]
+            pose = self._connection.current_tcp_pose
+            pose[3:] = list(yawed_orientation(pose[3:], -dq6))
+            self._connection.current_q = list(joints)
+        return ok
 
     def moveJ_IK(
         self,
@@ -142,9 +150,16 @@ class _FakeRobotConnection:
         )
         self._connected = connected
         self._control = _FakeRTDEControl(self, fail_on=fail_on)
+        self.current_q = list(MotionController.HOME_JOINTS)
+        self.joint_read_error: Optional[Exception] = None
 
     def is_mock_mode(self) -> bool:
         return False
+
+    def get_joint_positions(self) -> list[float]:
+        if self.joint_read_error is not None:
+            raise self.joint_read_error
+        return list(self.current_q)
 
     @property
     def control(self) -> Optional[_FakeRTDEControl]:
@@ -279,6 +294,70 @@ class TestMoveToPick:
         for _, pose, _, _ in conn._control.calls:
             assert pose[3:] == pytest.approx(custom_ori)
 
+    def test_yawed_pick_turns_wrist_3_at_approach_then_holds_yaw(self):
+        conn = _FakeRobotConnection()
+        controller = MotionController(conn)
+        default = controller.get_default_orientation()
+        yaw = np.radians(-9.7)
+        yawed = list(yawed_orientation(default, yaw))
+
+        assert controller.move_to_pick([0.4, 0.2, 0.15], orientation=yawed) is True
+
+        calls = conn._control.calls
+        assert [c[0] for c in calls] == ["moveJ_IK", "moveJ", "moveL", "moveL"]
+        assert calls[0][1] == pytest.approx([0.4, 0.2, 0.25, *default])
+        q_before = list(MotionController.HOME_JOINTS)
+        assert calls[1][1][:5] == pytest.approx(q_before[:5])
+        assert calls[1][1][5] == pytest.approx(q_before[5] - yaw)
+        assert calls[2][1] == pytest.approx([0.4, 0.2, 0.15, *yawed])
+        assert calls[3][1] == pytest.approx([0.4, 0.2, 0.25, *yawed])
+        assert orientation_delta_rad(conn.current_tcp_pose[3:], yawed) < 1e-9
+
+    def test_yawed_pick_checks_ik_for_transit_yawed_approach_and_target(self):
+        conn = _FakeRobotConnection()
+        controller = MotionController(conn)
+        default = controller.get_default_orientation()
+        yawed = list(yawed_orientation(default, np.radians(15.0)))
+
+        assert controller.move_to_pick([0.4, 0.2, 0.15], orientation=yawed) is True
+
+        assert conn._control.ik_checks == [
+            pytest.approx([0.4, 0.2, 0.25, *default]),
+            pytest.approx([0.4, 0.2, 0.25, *yawed]),
+            pytest.approx([0.4, 0.2, 0.15, *yawed]),
+        ]
+
+    def test_yawed_pick_aborts_when_wrist_move_fails(self):
+        conn = _FakeRobotConnection(fail_on={"moveJ": 1})
+        controller = MotionController(conn)
+        yawed = list(yawed_orientation(controller.get_default_orientation(), np.radians(15.0)))
+
+        assert controller.move_to_pick([0.4, 0.2, 0.15], orientation=yawed) is False
+
+        assert [c[0] for c in conn._control.calls] == ["moveJ_IK", "moveJ"]
+        assert controller._gripper_closed is False
+
+    def test_yawed_pick_aborts_when_joints_cannot_be_read(self):
+        conn = _FakeRobotConnection()
+        conn.joint_read_error = RuntimeError("rtde receive dropped")
+        controller = MotionController(conn)
+        yawed = list(yawed_orientation(controller.get_default_orientation(), np.radians(15.0)))
+
+        assert controller.move_to_pick([0.4, 0.2, 0.15], orientation=yawed) is False
+
+        assert [c[0] for c in conn._control.calls] == ["moveJ_IK"]
+
+    def test_yawed_pick_in_mock_mode_logs_wrist_move(self, caplog):
+        controller = MotionController(_make_mock_connection())
+        yawed = list(yawed_orientation(controller.get_default_orientation(), np.radians(15.0)))
+
+        assert controller.move_to_pick([0.5, 0.3, 0.2], orientation=yawed) is True
+
+        lines = _mock_lines(caplog)
+        assert [line.split(" to ")[0] for line in lines] == [
+            "MOCK moveJ_IK", "MOCK moveJ", "MOCK moveL", "MOCK Gripper closed", "MOCK moveL",
+        ]
+
     def test_pick_opens_gripper_first_when_already_closed(self, caplog):
         controller = MotionController(_make_mock_connection())
         controller.close_gripper()
@@ -409,6 +488,40 @@ class TestSafetyGuardrailsAndErrorPaths:
 
         assert _mock_lines(caplog) == []
         assert any(r.levelno == logging.ERROR and "lateral" in r.getMessage() for r in caplog.records)
+
+    def test_move_linear_rejects_orientation_change_without_command(self):
+        initial = [0.4, -0.2, 0.3, 0.0, float(np.pi), 0.0]
+        conn = _FakeRobotConnection(initial_tcp_pose=initial)
+        controller = MotionController(conn)
+        turned = list(yawed_orientation(initial[3:], np.radians(10.0)))
+
+        with pytest.raises(ValueError, match="orientation"):
+            controller._move_linear([0.4, -0.2, 0.2, *turned])
+
+        assert conn._control.calls == []
+        assert conn.current_tcp_pose == initial
+
+    def test_move_linear_rejects_orientation_change_in_mock_mode(self, caplog):
+        controller = MotionController(_make_mock_connection())
+        start = controller._get_current_tcp_pose()
+        turned = list(yawed_orientation(start[3:], np.radians(10.0)))
+
+        with pytest.raises(ValueError, match="orientation"):
+            controller._move_linear([*start[:2], start[2] - 0.1, *turned])
+
+        assert _mock_lines(caplog) == []
+
+    def test_move_linear_allows_equivalent_rotvec_and_sub_tolerance_change(self):
+        conn = _FakeRobotConnection(
+            initial_tcp_pose=[0.4, -0.2, 0.3, 0.0, float(np.pi), 0.0]
+        )
+        controller = MotionController(conn)
+        nudged = list(yawed_orientation([0.0, float(np.pi), 0.0], np.radians(0.2)))
+
+        # [0, -pi, 0] is the same rotation as [0, pi, 0]; a controller may report either.
+        assert controller._move_linear([0.4, -0.2, 0.2, 0.0, -float(np.pi), 0.0]) is True
+        assert controller._move_linear([0.4, -0.2, 0.3, *nudged]) is True
+        assert len(conn._control.calls) == 2
 
     def test_move_linear_rejects_just_over_1mm_lateral_delta(self):
         conn = _FakeRobotConnection(

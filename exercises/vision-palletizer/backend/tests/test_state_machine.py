@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from palletizer.grid import calculate_place_positions
 from robot.motion import MotionController
@@ -20,7 +21,13 @@ from palletizer.state_machine import (
 )
 from state_machine.core import StateMachine
 from state_machine.decorators import on_enter_state
-from transforms.coordinate import camera_to_robot
+from transforms.coordinate import (
+    camera_to_robot,
+    camera_yaw_to_robot_yaw,
+    fold_symmetric_yaw,
+    orientation_delta_rad,
+    yawed_orientation,
+)
 
 
 class _TestablePalletizerStateMachine(StateMachine):
@@ -167,13 +174,25 @@ class TestStateTransitions:
         machine.trigger("finished_placing")
         assert machine.current_state == PalletizerState.PICKING
     
-    def test_cycle_complete_returns_to_idle(self):
+    def test_cycle_complete_homes_then_returns_to_idle(self):
         machine = create_machine()
         machine.trigger("start")
         machine.trigger("finished_homing")
         machine.trigger("finished_picking")
         machine.trigger("cycle_complete")
+        assert machine.current_state == PalletizerState.HOMING
+        machine.trigger("finished_rehoming")
         assert machine.current_state == PalletizerState.IDLE
+
+    def test_queue_empty_homes_then_returns_to_picking(self):
+        machine = create_machine()
+        machine.trigger("start")
+        machine.trigger("finished_homing")
+        machine.trigger("finished_picking")
+        machine.trigger("queue_empty")
+        assert machine.current_state == PalletizerState.HOMING
+        machine.trigger("finished_homing")
+        assert machine.current_state == PalletizerState.PICKING
 
 
 class TestStopAndReset:
@@ -209,9 +228,9 @@ DETECTIONS_FILE = Path(__file__).resolve().parent.parent / "data" / "camera_dete
 STATE_LOGGER = "palletizer.state_machine"
 
 
-def _camera_detections(count: int) -> list[tuple[float, float, float]]:
+def _camera_detections(count: int) -> list[tuple[float, float, float, float]]:
     detections = json.loads(DETECTIONS_FILE.read_text())["detections"]
-    return [(d["x_mm"], d["y_mm"], d["z_mm"]) for d in detections[:count]]
+    return [(d["x_mm"], d["y_mm"], d["z_mm"], d["yaw_deg"]) for d in detections[:count]]
 
 
 class Stepping:
@@ -223,6 +242,7 @@ class Stepping:
 
 
 START_POSE_M = [0.0, -0.4, 0.4]
+DEFAULT_ORIENTATION = [0.0, float(np.pi), 0.0]
 
 
 class FakeMotion:
@@ -234,6 +254,8 @@ class FakeMotion:
     def __init__(self, home=True, pick=True, place=True):
         self.behaviour = {"home": home, "pick": pick, "place": place}
         self.calls: list[tuple[str, tuple]] = []
+        self.pick_orientations: list = []
+        self.place_orientations: list = []
         self.pose = list(START_POSE_M)
         self.stop_requested = threading.Event()
         self.stop_calls = 0
@@ -273,10 +295,15 @@ class FakeMotion:
     def move_to_home(self):
         return self._act("home")
 
+    def get_default_orientation(self):
+        return list(DEFAULT_ORIENTATION)
+
     def move_to_pick(self, position, orientation=None):
+        self.pick_orientations.append(orientation)
         return self._act("pick", list(position))
 
     def move_to_place(self, position, orientation=None):
+        self.place_orientations.append(orientation)
         return self._act("place", list(position))
 
 
@@ -424,11 +451,77 @@ class TestPickingCallback:
                 place_gate.set()
 
         asyncio.run(scenario())
-        expected_mm = camera_to_robot(np.array(detection))
+        expected_mm = camera_to_robot(np.array(detection[:3]))
         [(pick_m,)] = motion.calls_named("pick")
         assert np.allclose(pick_m, expected_mm / 1000.0)
         assert np.allclose(machine.context.pick_position, expected_mm)
         assert len(machine.context.pending_detections_mm) == 0
+
+    @staticmethod
+    def _pick_one(detection, box_size_mm=(100.0, 100.0, 50.0)):
+        motion = FakeMotion()
+        machine = _machine(motion, detections=0)
+        assert machine.configure(
+            rows=1, cols=1, box_size_mm=box_size_mm, pallet_origin_mm=(400.0, -200.0, 100.0)
+        )
+        machine.context.pending_detections_mm.append(detection)
+
+        async def scenario():
+            machine.begin()
+            await _wait_until(_in_state(machine, PalletizerState.IDLE))
+
+        asyncio.run(scenario())
+        [orientation] = motion.pick_orientations
+        return motion, machine, orientation
+
+    def test_yaw_15_rotates_pick_orientation_about_base_z(self, caplog):
+        caplog.set_level(logging.INFO, logger=STATE_LOGGER)
+        x, y, z, _ = _camera_detections(1)[0]
+
+        motion, _, orientation = self._pick_one((x, y, z, 15.0))
+
+        expected = yawed_orientation(DEFAULT_ORIENTATION, camera_yaw_to_robot_yaw(15.0))
+        assert np.allclose(orientation, expected)
+        assert np.degrees(orientation_delta_rad(DEFAULT_ORIENTATION, orientation)) == pytest.approx(14.899, abs=1e-3)
+        assert any(
+            "yaw 15.0 deg" in r.getMessage() and "tool yaw 14.9 deg" in r.getMessage()
+            for r in caplog.records
+        )
+
+    def test_yaw_0_uses_default_orientation_unchanged(self):
+        x, y, z, _ = _camera_detections(1)[0]
+        _, _, orientation = self._pick_one((x, y, z, 0.0))
+        assert list(orientation) == DEFAULT_ORIENTATION
+
+    def test_place_keeps_default_orientation_after_yawed_pick(self):
+        motion, _, _ = self._pick_one(_camera_detections(2)[1])
+        assert motion.place_orientations == [None]
+
+    @pytest.mark.parametrize(
+        "box_size_mm, period, limit_deg",
+        [((100.0, 100.0, 50.0), np.pi / 2.0, 45.0), ((150.0, 100.0, 50.0), np.pi, 90.0)],
+    )
+    def test_yaw_folds_by_box_symmetry(self, box_size_mm, period, limit_deg):
+        x, y, z, _ = _camera_detections(1)[0]
+
+        _, _, orientation = self._pick_one((x, y, z, 120.0), box_size_mm=box_size_mm)
+
+        expected_yaw = fold_symmetric_yaw(camera_yaw_to_robot_yaw(120.0), period)
+        assert np.allclose(orientation, yawed_orientation(DEFAULT_ORIENTATION, expected_yaw))
+        assert np.degrees(orientation_delta_rad(DEFAULT_ORIENTATION, orientation)) <= limit_deg + 1e-9
+
+    def test_malformed_detection_faults_without_pick(self):
+        motion = FakeMotion()
+        machine = _machine(motion, rows=1, cols=1)
+        machine.context.pending_detections_mm.append((50.0, -30.0, -631.8))
+
+        async def scenario():
+            machine.begin()
+            await _wait_until(_in_state(machine, PalletizerState.FAULT))
+
+        asyncio.run(scenario())
+        assert "invalid detection" in machine.context.error_message
+        assert motion.calls_named("pick") == []
 
     def test_pick_returns_false_faults_and_motion_ceases(self):
         motion = FakeMotion(pick=False)
@@ -500,6 +593,67 @@ class TestPlacingCallback:
         expected = [[c / 1000.0 for c in slot] for slot in machine.context.place_positions]
         assert np.allclose(placed, expected)
         assert len(motion.calls_named("pick")) == 4
+
+    def test_cycle_complete_homes_arm_before_idle(self):
+        motion = FakeMotion()
+        machine = _machine(motion, rows=1, cols=1, detections=1)
+
+        async def scenario():
+            machine.begin()
+            await _wait_until(_in_state(machine, PalletizerState.IDLE))
+
+        asyncio.run(scenario())
+        assert [name for name, _ in motion.calls] == ["home", "pick", "place", "home"]
+        assert machine.context.current_box_index == 1
+
+    def test_cycle_complete_home_failure_faults(self):
+        place_gate = threading.Event()
+        motion = FakeMotion(place=place_gate)
+        machine = _machine(motion, rows=1, cols=1, detections=1)
+
+        async def scenario():
+            machine.begin()
+            await _wait_until(lambda: motion.calls_named("place"))
+            motion.behaviour["home"] = False
+            place_gate.set()
+            await _wait_until(_in_state(machine, PalletizerState.FAULT))
+
+        asyncio.run(scenario())
+        assert "Homing failed" in machine.context.error_message
+        assert machine.context.current_box_index == 1
+
+    def test_empty_queue_after_place_homes_then_waits_for_detection(self):
+        motion = FakeMotion()
+        machine = _machine(motion, rows=2, cols=1, detections=1, detection=2.0)
+
+        async def scenario():
+            machine.begin()
+            await _wait_until(lambda: len(motion.calls_named("home")) == 2)
+            await _wait_until(_in_state(machine, PalletizerState.PICKING))
+            await asyncio.sleep(0.05)
+            assert [name for name, _ in motion.calls] == ["home", "pick", "place", "home"]
+
+            machine.context.pending_detections_mm.append(_camera_detections(2)[1])
+            await _wait_until(_in_state(machine, PalletizerState.IDLE))
+
+        asyncio.run(scenario())
+        assert [name for name, _ in motion.calls] == [
+            "home", "pick", "place", "home", "pick", "place", "home",
+        ]
+        assert machine.context.current_box_index == 2
+
+    def test_queued_detection_after_place_picks_without_homing(self):
+        motion = FakeMotion()
+        machine = _machine(motion, rows=2, cols=1, detections=2)
+
+        async def scenario():
+            machine.begin()
+            await _wait_until(_in_state(machine, PalletizerState.IDLE))
+
+        asyncio.run(scenario())
+        assert [name for name, _ in motion.calls] == [
+            "home", "pick", "place", "pick", "place", "home",
+        ]
 
     def test_boxes_remaining_returns_to_picking(self):
         motion = FakeMotion()
@@ -750,7 +904,8 @@ class TestStateMachineLogging:
             "State Running_picking -> Running_placing (trigger=finished_picking)",
             "State Running_placing -> Running_picking (trigger=finished_placing)",
             "State Running_picking -> Running_placing (trigger=finished_picking)",
-            "State Running_placing -> ready (trigger=cycle_complete)",
+            "State Running_placing -> Running_homing (trigger=cycle_complete)",
+            "State Running_homing -> ready (trigger=finished_rehoming)",
         ]
 
     def test_fault_logs_error_with_message(self, caplog):

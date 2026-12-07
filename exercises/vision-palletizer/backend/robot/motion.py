@@ -12,6 +12,8 @@ import time
 from typing import Callable, Optional, Sequence
 import numpy as np
 
+from transforms.coordinate import orientation_delta_rad, yaw_about_base_z
+
 from .connection import RobotConnection
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,8 @@ class MotionController:
     DEFAULT_JOINT_VELOCITY = 1.0        # rad/s
     DEFAULT_JOINT_ACCELERATION = 1.0    # rad/s²
     LINEAR_XY_TOLERANCE_M = 1e-3        # 1mm max lateral delta for strict vertical moveL
+    LINEAR_ROT_TOLERANCE_RAD = math.radians(0.5)  # max tool rotation during a vertical moveL
+    WRIST_YAW_MIN_RAD = 1e-6            # below this a target is treated as unyawed
     DEFAULT_ORIENTATION = [2.019, -2.407, 0.0] # orientation confirmed from ursim
     HOME_JOINTS = [-0.0873, -1.7453, -1.5708, -1.396263, 1.5708, 0.0873] # derived from ursim joint
     STOP_JOINT_DECELERATION = 2.0       # rad/s², stopJ (ur_rtde default)
@@ -245,16 +249,29 @@ class MotionController:
         *,
         close_on_target: bool,
     ) -> bool:
-        """Execute approach -> vertical descend -> gripper action -> vertical retract."""
+        """
+        Execute approach -> (wrist 3 yaw) -> vertical descend -> gripper action -> vertical retract.
+
+        A target that is the default orientation turned about base Z is reached
+        by transiting at the default orientation and then turning only wrist 3
+        at approach height, so the yaw is a distinct joint move rather than
+        being folded into the IK transit.
+        """
         approach_offset = self._validate_approach_offset()
         target_pose = self._build_pose(position, orientation)
         approach_pose = list(target_pose)
         approach_pose[2] += approach_offset
 
+        default_orientation = self.get_default_orientation()
+        wrist_yaw = yaw_about_base_z(default_orientation, target_pose[3:])
+        turn_wrist = wrist_yaw is not None and abs(wrist_yaw) > self.WRIST_YAW_MIN_RAD
+        transit_pose = approach_pose[:3] + list(default_orientation) if turn_wrist else approach_pose
+
         action = "pick" if close_on_target else "place"
         logger.info("Starting %s at %s", action, target_pose[:3])
 
-        if not self._poses_reachable((approach_pose, target_pose), action):
+        checks = (transit_pose, approach_pose, target_pose) if turn_wrist else (approach_pose, target_pose)
+        if not self._poses_reachable(checks, action):
             return False
 
         if close_on_target and self._gripper_closed:
@@ -263,10 +280,14 @@ class MotionController:
                 logger.error("Aborting %s: failed to open gripper before approach", action)
                 return False
 
-        if not self._move_joint_ik(approach_pose):
+        if not self._move_joint_ik(transit_pose):
             # read ursim for actual pose when pickup failed
             actual_q = self._get_actual_q_safe()
-            logger.error("Aborting %s: approach move to %s failed. Actual Q: %s", action, approach_pose[:3], actual_q)
+            logger.error("Aborting %s: approach move to %s failed. Actual Q: %s", action, transit_pose[:3], actual_q)
+            return False
+
+        if turn_wrist and not self._turn_wrist(wrist_yaw, approach_pose):
+            logger.error("Aborting %s: wrist yaw of %.1f deg failed", action, math.degrees(wrist_yaw))
             return False
 
         if not self._move_linear(target_pose):
@@ -285,6 +306,26 @@ class MotionController:
         logger.info("Completed %s at %s", action, target_pose[:3])
         return True
     
+    def _turn_wrist(self, yaw_rad: float, expected_pose: list[float]) -> bool:
+        """
+        Turn the downward tool about base Z by yaw_rad using wrist 3 only.
+
+        The tool Z axis points down, so a +yaw about base Z is a -yaw about
+        the flange axis that wrist 3 turns. expected_pose is the TCP pose this
+        should produce (tracked in mock mode, checked by the next moveL).
+        """
+        joints = self._get_actual_q_safe()
+        if joints is None:
+            logger.error("Wrist turn not sent: actual joint positions unavailable")
+            return False
+        joints[5] -= yaw_rad
+        logger.info("Turning wrist 3 by %.1f deg for tool yaw %.1f deg", -math.degrees(yaw_rad), math.degrees(yaw_rad))
+        if not self._move_joint(joints):
+            return False
+        if self.connection.is_mock_mode():
+            self._mock_tcp_pose = list(expected_pose)
+        return True
+
     def move_to_pick(
         self,
         position: list[float],
@@ -386,6 +427,24 @@ class MotionController:
                 f"_move_linear forbids lateral XY motion "
                 f"({lateral_delta:.4f} m > {self.LINEAR_XY_TOLERANCE_M:.4f} m); "
                 f"use _move_joint_ik for lateral transit"
+            )
+
+        # Rotating a held or about-to-be-gripped box below approach height can
+        # sweep it into neighbours; yaw belongs on the joint-space approach.
+        rotation_delta = orientation_delta_rad(current[3:], target[3:])
+        if rotation_delta > self.LINEAR_ROT_TOLERANCE_RAD:
+            logger.error(
+                "moveL refused: orientation change %.2f deg exceeds %.2f deg (current %s -> target %s)",
+                math.degrees(rotation_delta),
+                math.degrees(self.LINEAR_ROT_TOLERANCE_RAD),
+                current[3:],
+                target[3:],
+            )
+            raise ValueError(
+                f"_move_linear forbids orientation change "
+                f"({math.degrees(rotation_delta):.2f} deg > "
+                f"{math.degrees(self.LINEAR_ROT_TOLERANCE_RAD):.2f} deg); "
+                f"apply orientation on the _move_joint_ik approach"
             )
 
         if self._refuse_if_stopped("moveL"):
